@@ -14,13 +14,13 @@ concurrency:
 
 jobs:
   package:
-    # macos-13 is retired. macos-15-intel is the standard x86_64 runner (macos-15-large is a paid larger runner).
+    # macos-13 and macos-14 are retired. macos-15-intel is the standard x86_64 runner (macos-15-large is a paid larger runner).
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: macos-aarch64
-            os: macos-14
+            os: macos-15
             target: aarch64-apple-darwin
             formats: app,dmg
           - name: macos-x86_64
@@ -158,6 +158,18 @@ jobs:
       - name: Install cargo-packager
         if: steps.cache-packager.outputs.cache-hit != 'true'
         run: cargo install cargo-packager --version 0.11.8 --locked
+
+      # cargo-packager 0.11.8 downloads AppRun with mode 0764, so the AppDir copy
+      # is 0744 and appimagetool refuses it. A tool already in its cache is not
+      # downloaded again, so seed it executable for everyone.
+      - name: Seed AppRun for the AppImage
+        if: startsWith(matrix.os, 'ubuntu')
+        shell: bash
+        run: |
+          tools="${XDG_CACHE_HOME:-$HOME/.cache}/.cargo-packager/AppImage"
+          mkdir -p "$tools"
+          curl -fsSL -o "$tools/AppRun-x86_64" https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          chmod 0755 "$tools/AppRun-x86_64"
 
       - name: Package
         shell: bash
