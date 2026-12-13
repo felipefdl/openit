@@ -117,7 +117,8 @@ mod tests {
   #[gpui_kit::test]
   fn dropping_two_paths_on_an_empty_window_fills_it_and_opens_one_more(cx: &mut TestAppContext) {
     init_app(cx);
-    cx.update(open_empty_window);
+    cx.update(|cx| open_empty_window(cx).detach());
+    cx.run_until_parked();
     let empty = cx.windows().into_iter().next().expect("one empty window");
     assert!(root_is::<EmptyView>(cx, empty));
 

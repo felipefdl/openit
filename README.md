@@ -64,7 +64,7 @@ The AppImage does not ship `openit` or `oi`. Symlink those by hand.
 
 ## Build
 
-Requires Rust 1.98.1 or newer and [`just`](https://github.com/casey/just).
+Requires Rust 1.100 or newer and [`just`](https://github.com/casey/just).
 
 ```sh
 just check

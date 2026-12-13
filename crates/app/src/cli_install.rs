@@ -283,9 +283,7 @@ mod dialog {
       is_resizable: false,
       ..TitleBar::window_options()
     };
-    if let Err(error) = cx.open_window(options, |window, cx| cx.new(|cx| InstallView::new(window, cx))) {
-      tracing::error!(%error, "install window open failed");
-    }
+    crate::window::open_root_window(options, |window, cx| cx.new(|cx| InstallView::new(window, cx)), cx).detach();
   }
 
   struct InstallView {

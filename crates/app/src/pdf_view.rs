@@ -1263,10 +1263,7 @@ impl PdfView {
     let anchor_y = anchor
       .map(|point| point.y)
       .or_else(|| viewport.map(|viewport| viewport.origin.y + viewport.size.height / 2.));
-    let offset = anchor_y
-      .zip(viewport)
-      .map(|(y, viewport)| y - viewport.origin.y)
-      .unwrap_or_default();
+    let offset = anchor_y.zip(viewport).map_or_default(|(y, viewport)| y - viewport.origin.y);
     let document_y = self.scroll_y + offset;
     self.zoom = zoom;
     self.generation = self.generation.saturating_add(1);
@@ -1563,7 +1560,7 @@ impl PdfView {
     let (background, paper, shadow) = (theme.background, gpui_kit::white(), theme.foreground.opacity(0.18));
     let viewport = Rc::clone(&self.viewport);
     let plan = PlanSource {
-      pages: self.document().map(|document| document.pages().to_vec()).unwrap_or_default(),
+      pages: self.document().map_or_default(|document| document.pages().to_vec()),
       layout: laid_out.map(|(layout, _)| layout),
       scale: self.scale(),
       resolves_fit: matches!(self.zoom, Zoom::FitWidth),
@@ -2079,8 +2076,7 @@ impl PlanSource {
       let overlay = |source: &Overlays| {
         source
           .get(&page)
-          .map(|rects| rects.iter().map(|rect| place(*rect, origin, scale)).collect())
-          .unwrap_or_default()
+          .map_or_default(|rects| rects.iter().map(|rect| place(*rect, origin, scale)).collect())
       };
       plan.push(PagePaint {
         bounds: Bounds { origin, size: bounds.size },

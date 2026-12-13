@@ -164,7 +164,7 @@ pub struct Match {
 
 /// Read every text run of the document.
 ///
-/// An encrypted document is re-read from `path`. pdf-inspector 1.19.0 exposes
+/// An encrypted document is re-read from `path`. pdf-inspector 1.27.2 exposes
 /// `extract_text_with_positions_mem` without a password and
 /// `extract_text_with_positions_pages_with_password` only on a path; there is no
 /// in-memory extract-with-password entry point.
@@ -343,7 +343,7 @@ fn after(layer: &TextLayer, position: TextPos) -> TextPos {
 /// The line text around a hit, trimmed for the results list.
 fn context_for(layer: &TextLayer, start: TextPos, end: TextPos) -> String {
   const MAX_CONTEXT: usize = 120;
-  let mut context = layer.line(start.page, start.line).map(TextLine::text).unwrap_or_default();
+  let mut context = layer.line(start.page, start.line).map_or_default(TextLine::text);
   if end.line != start.line
     && let Some(next) = layer.line(end.page, end.line)
   {

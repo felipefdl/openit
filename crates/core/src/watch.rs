@@ -144,8 +144,9 @@ mod tests {
       let _ = tx.send(());
     })
     .unwrap();
-    std::thread::sleep(Duration::from_millis(200));
-    while rx.try_recv().is_ok() {}
+    // FSEvents can deliver a.txt's own creation late, after the watch starts;
+    // wait until the watcher has been quiet for a while before the sibling write.
+    while rx.recv_timeout(Duration::from_millis(300)).is_ok() {}
 
     fs::write(dir.path().join("b.txt"), "other").unwrap();
 

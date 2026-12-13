@@ -305,11 +305,30 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, Error> {
 /// usvg's fallback when an SVG declares no size.
 const SVG_DEFAULT_SIZE: (u32, u32) = (100, 100);
 
+/// How much of an `.svgz` file is inflated to find the root `<svg>` tag: enough
+/// for any real header, small enough that a hostile archive costs nothing.
+const SVGZ_PROBE_BYTES: u64 = 64 * 1024;
+
 /// Read the root `<svg>` size without an XML parser: `width`/`height` first,
-/// then the `viewBox` extent, then usvg's own default.
+/// then the `viewBox` extent, then usvg's own default. Gzip input (`.svgz`) is
+/// inflated up to [`SVGZ_PROBE_BYTES`] first.
 fn svg_size(bytes: &[u8]) -> (u32, u32) {
-  let Ok(text) = std::str::from_utf8(bytes) else {
-    return SVG_DEFAULT_SIZE;
+  let inflated;
+  let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
+    let mut out = Vec::new();
+    // A damaged stream keeps what it decoded before the error.
+    if let Err(error) = flate2::read::GzDecoder::new(bytes).take(SVGZ_PROBE_BYTES).read_to_end(&mut out) {
+      tracing::debug!(%error, "svgz header did not inflate cleanly");
+    }
+    inflated = out;
+    inflated.as_slice()
+  } else {
+    bytes
+  };
+  // The probe can cut a character in half; the tag sits before the cut.
+  let text = match std::str::from_utf8(bytes) {
+    Ok(text) => text,
+    Err(error) => std::str::from_utf8(bytes.get(..error.valid_up_to()).unwrap_or_default()).unwrap_or_default(),
   };
   let Some(start) = text.find("<svg") else {
     return SVG_DEFAULT_SIZE;
@@ -330,11 +349,19 @@ fn svg_size(bytes: &[u8]) -> (u32, u32) {
     Some((numbers.next()?, numbers.next()?))
   });
   match (width, height, view_box) {
-    (Some(width), None, Some((_, box_height))) => (width, box_height),
-    (None, Some(height), Some((box_width, _))) => (box_width, height),
+    (Some(width), None, Some((box_width, box_height))) => (width, scale_side(width, box_height, box_width)),
+    (None, Some(height), Some((box_width, box_height))) => (scale_side(height, box_width, box_height), height),
     (_, _, Some(size)) => size,
     _ => SVG_DEFAULT_SIZE,
   }
+}
+
+/// `side * numerator / denominator`, rounded half up, as usvg derives the
+/// missing side of an `<svg>` from its `viewBox` aspect ratio.
+fn scale_side(side: u32, numerator: u32, denominator: u32) -> u32 {
+  let denominator = u64::from(denominator.max(1));
+  let scaled = (u64::from(side) * u64::from(numerator) + denominator / 2) / denominator;
+  u32::try_from(scaled).unwrap_or(u32::MAX).max(1)
 }
 
 /// The value of `name="..."` or `name='...'` inside one start tag.
@@ -384,7 +411,7 @@ fn parse_length(value: &str) -> Option<u32> {
 mod tests {
   use std::fs;
 
-  use super::{Error, ImageFormat, MAX_TEXT_BYTES, Revision, Snapshot, load_image, load_pdf, load_text};
+  use super::{Error, ImageFormat, MAX_TEXT_BYTES, Revision, Snapshot, load_image, load_pdf, load_text, probe_image};
   use crate::kind::DocumentKind;
   use crate::watch::Fingerprint;
 
@@ -524,6 +551,29 @@ mod tests {
     let loaded = load_image(&path).unwrap();
 
     assert_eq!((loaded.width, loaded.height), (24, 12));
+  }
+
+  #[test]
+  fn probe_image_derives_a_missing_svg_side_from_the_view_box_ratio() {
+    let width_only = br#"<svg xmlns="http://www.w3.org/2000/svg" width="48" viewBox="0 0 24 12"/>"#;
+    let height_only = br#"<svg xmlns="http://www.w3.org/2000/svg" height="30" viewBox="0 0 24 12"/>"#;
+
+    let (_, width, height) = probe_image(width_only, DocumentKind::Svg).unwrap();
+    assert_eq!((width, height), (48, 24));
+    let (_, width, height) = probe_image(height_only, DocumentKind::Svg).unwrap();
+    assert_eq!((width, height), (60, 30));
+  }
+
+  #[test]
+  fn probe_image_reads_the_size_of_a_gzipped_svg() {
+    use std::io::Write as _;
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="200" viewBox="0 0 100 50"><rect width="100" height="50"/></svg>"#;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(svg).unwrap();
+    let svgz = encoder.finish().unwrap();
+
+    let (_, width, height) = probe_image(&svgz, DocumentKind::Svg).unwrap();
+    assert_eq!((width, height), (200, 100));
   }
 
   #[test]

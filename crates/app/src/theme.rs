@@ -207,7 +207,7 @@ pub fn theme_config(spec: &ThemeSpec, palette: &UiPalette, _base: &ThemeStyle) -
   set_color!(list_head, palette.sidebar);
   set_color!(popover, palette.popover);
   set_color!(popover_foreground, palette.popover_foreground);
-  set_color!(selection, palette.selection);
+  set_color!(selection, translucent_selection(palette.selection));
   set_color!(link, palette.link);
   set_color!(link_hover, palette.link_hover);
   set_color!(link_active, palette.link_hover);
@@ -239,21 +239,33 @@ pub fn theme_config(spec: &ThemeSpec, palette: &UiPalette, _base: &ThemeStyle) -
     },
   };
 
-  ThemeConfig {
-    name: spec.name.clone().into(),
-    mode: if spec.kind == ThemeKind::Dark {
-      GpuiThemeMode::Dark
-    } else {
-      GpuiThemeMode::Light
-    },
-    colors,
-    highlight,
-    ..Default::default()
-  }
+  let mut config = ThemeConfig::default();
+  config.name = spec.name.clone().into();
+  config.mode = if spec.kind == ThemeKind::Dark {
+    GpuiThemeMode::Dark
+  } else {
+    GpuiThemeMode::Light
+  };
+  config.colors = colors;
+  config.highlight = highlight;
+  config
 }
 
 fn hex(color: Rgba) -> SharedString {
   color.to_hex().into()
+}
+
+/// Highest selection alpha, the 0.3 gpui-component capped every selection at before 0.13.
+const SELECTION_ALPHA_CAP: u8 = 77;
+
+/// gpui-component 0.13 paints a theme's `selection.background` as given. Themes may author
+/// their player selection or `element.selected` opaque, so the cap keeps selected text readable.
+const fn translucent_selection(selection: Rgba) -> Rgba {
+  if selection.a > SELECTION_ALPHA_CAP {
+    selection.with_alpha(SELECTION_ALPHA_CAP)
+  } else {
+    selection
+  }
 }
 
 /// A palette color as a GPUI `Hsla`, for elements gpui-component does not paint.
@@ -460,13 +472,11 @@ fn bases_from(sources: &HashMap<String, Rc<FamilySource>>) -> (ThemeStyle, Theme
   let dark = specs
     .iter()
     .find(|spec| spec.name == "One Dark")
-    .map(|spec| spec.style.clone())
-    .unwrap_or_default();
+    .map_or_default(|spec| spec.style.clone());
   let light = specs
     .iter()
     .find(|spec| spec.name == "One Light")
-    .map(|spec| spec.style.clone())
-    .unwrap_or_default();
+    .map_or_default(|spec| spec.style.clone());
   (dark, light, specs)
 }
 
@@ -699,6 +709,28 @@ mod tests {
         ThemeCatalog::get(cx).palette("same-user").map(|palette| palette.background),
         Some(Rgba::rgb(1, 2, 3))
       );
+    });
+  }
+
+  #[gpui_kit::test]
+  fn an_opaque_theme_selection_is_painted_translucent(cx: &TestAppContext) {
+    let dir = tempfile::tempdir().expect("theme directory");
+    std::fs::write(
+      dir.path().join("solid.json"),
+      r##"{"name":"Solid","themes":[{"name":"Solid Dark","appearance":"dark","style":{"players":[{"selection":"#454a56"}]}}]}"##,
+    )
+    .expect("user theme");
+    cx.update(|cx| {
+      gpui_kit::init(cx);
+      cx.set_global(AppSettings(Settings::default()));
+      cx.set_global(ThemeDirs { user: Some(dir.path().to_path_buf()) });
+      init(cx);
+      reload_user_themes(None, cx);
+      let palette = ThemeCatalog::get(cx).palette("solid-dark").expect("user theme palette");
+      assert_eq!(palette.selection.a, 255, "the theme authors an opaque selection");
+      apply_theme("solid-dark", ThemeKind::Dark, None, cx);
+      let selection = Theme::global(cx).selection;
+      assert!(selection.a > 0.0 && selection.a <= 0.31, "selection alpha {}", selection.a);
     });
   }
 

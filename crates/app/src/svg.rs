@@ -59,7 +59,7 @@ pub(crate) fn rasterize_to(
   let scale_x = f32::from(u16::try_from(width).unwrap_or(u16::MAX)) / intrinsic.width().max(1.0);
   let scale_y = f32::from(u16::try_from(height).unwrap_or(u16::MAX)) / intrinsic.height().max(1.0);
   resvg::render(&tree, tiny_skia::Transform::from_scale(scale_x, scale_y), &mut pixmap.as_mut());
-  Ok((width, height, into_straight_rgba(pixmap)))
+  Ok((width, height, pixmap.take_demultiplied()))
 }
 
 /// Rasterize an SVG document for display, transformed and capped like a raster.
@@ -101,30 +101,7 @@ fn rasterize_tree(tree: &usvg::Tree, scale: f32) -> Result<(u32, u32, Vec<u8>), 
   let mut pixmap =
     tiny_skia::Pixmap::new(size.width(), size.height()).ok_or_else(|| "the image is too large to draw".to_owned())?;
   resvg::render(tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
-  Ok((size.width(), size.height(), into_straight_rgba(pixmap)))
-}
-
-fn into_straight_rgba(pixmap: tiny_skia::Pixmap) -> Vec<u8> {
-  let mut data = pixmap.take();
-  for chunk in data.as_chunks_mut::<4>().0 {
-    let [r, g, b, a] = chunk;
-    let alpha = *a;
-    if alpha == 0 || alpha == 255 {
-      continue;
-    }
-    *r = demultiply_channel(*r, alpha);
-    *g = demultiply_channel(*g, alpha);
-    *b = demultiply_channel(*b, alpha);
-  }
-  data
-}
-
-fn demultiply_channel(channel: u8, alpha: u8) -> u8 {
-  if alpha == 0 {
-    return 0;
-  }
-  let n = u32::from(channel) * 255 + u32::from(alpha) / 2;
-  u8::try_from(n / u32::from(alpha)).unwrap_or(u8::MAX)
+  Ok((size.width(), size.height(), pixmap.take_demultiplied()))
 }
 
 /// Parse one SVG document with fonts loaded and local reads bounded.
@@ -232,5 +209,32 @@ mod tests {
   #[test]
   fn rasterize_reports_a_parse_failure() {
     assert!(rasterize(b"<svg", 1.0, None).is_err());
+  }
+
+  #[test]
+  fn rasterize_returns_straight_alpha_for_a_semi_transparent_fill() {
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1" fill="#ff8000" fill-opacity="0.5"/></svg>"##;
+
+    let (_, _, rgba) = rasterize(svg, 1.0, None).unwrap();
+
+    assert_eq!(&rgba[..4], &[255, 128, 0, 128]);
+  }
+
+  #[test]
+  fn rasterize_reads_a_gzip_compressed_svg() {
+    // A 2x2 green square, gzip-compressed as a `.svgz` file stores it.
+    let svgz = [
+      0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x6d, 0x8c, 0x49, 0x0e, 0x80, 0x20, 0x0c, 0x00, 0xbf,
+      0x42, 0xea, 0x9d, 0x36, 0x78, 0x33, 0xc0, 0x67, 0x94, 0x2d, 0xc1, 0x25, 0xd0, 0x58, 0x9f, 0xaf, 0xdc, 0xbd, 0x4d,
+      0x32, 0x93, 0xb1, 0xfd, 0x4e, 0xea, 0xd9, 0xeb, 0xd1, 0x1d, 0x64, 0xe6, 0x6b, 0x41, 0x14, 0x11, 0x2d, 0xb3, 0x3e,
+      0x5b, 0x42, 0x43, 0x44, 0xf8, 0x15, 0xa0, 0xa4, 0x6c, 0x9c, 0x1d, 0x18, 0x50, 0x39, 0x94, 0x94, 0x79, 0xa0, 0xb7,
+      0x2d, 0xac, 0xfc, 0xab, 0x54, 0x2c, 0xb5, 0x3a, 0x98, 0x88, 0x62, 0x24, 0x02, 0xf4, 0x76, 0x6c, 0xfc, 0x0b, 0xc3,
+      0x8b, 0xd4, 0xef, 0x6e, 0x00, 0x00, 0x00,
+    ];
+
+    let (width, height, rgba) = rasterize(&svgz, 1.0, None).unwrap();
+
+    assert_eq!((width, height), (2, 2));
+    assert_eq!(&rgba[..4], &[0, 255, 0, 255]);
   }
 }

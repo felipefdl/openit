@@ -13,7 +13,7 @@ Out of scope: exact UI styling, benchmark thresholds (measured, not invented; se
 
 ## Approach
 
-OpenIt is a fresh application organized around documents. It uses gpui-kit 0.8.1 presentation primitives (`EditorState`/`Editor` for text, `TextViewState`/`TextView` for Markdown) and focused helpers where they fit (bounded image decoding, local-asset grant logic). It does not import a repository model, mandatory autosave, another application's window shell, or another product's branding, and it does not introduce a library shared with another application.
+OpenIt is a fresh application organized around documents. It uses gpui-kit 0.13.0 presentation primitives (`EditorState`/`Editor` for text, `TextViewState`/`TextView` for Markdown) and focused helpers where they fit (bounded image decoding, local-asset grant logic). It does not import a repository model, mandatory autosave, another application's window shell, or another product's branding, and it does not introduce a library shared with another application.
 
 Alternatives considered and rejected:
 
@@ -40,11 +40,11 @@ The document library has no GPUI dependency and no window state. It is the test 
 
 ## Toolchain and quality bar
 
-OpenIt adopts the Rust quality bar from the That's Home project unchanged, with the MSRV raised to 1.98.1:
+OpenIt adopts the Rust quality bar from the That's Home project unchanged, with the MSRV raised to 1.100:
 
-- Edition 2024, `rust-version = "1.98.1"`, virtual workspace root with resolver `"3"`, crates under `crates/`.
+- Edition 2024, `rust-version = "1.100"`, virtual workspace root with resolver `"3"`, crates under `crates/`.
 - Root `Cargo.toml` `[workspace.lints]`: `unsafe_code = "forbid"`, `missing_docs = "deny"`, clippy `all`, `pedantic`, `nursery`, and `cargo` at deny, the documented allow-list for known noise, and individually denied panic and silent-fail lints (`unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `unreachable`, `indexing_slicing`, `string_slice`, `as_conversions`, `print_stdout`, `print_stderr`, `dbg_macro`, `await_holding_lock`, `await_holding_refcell_ref`, `allow_attributes_without_reason`). Every member crate sets `[lints] workspace = true`.
-- `rustfmt.toml` (120 columns, 2 spaces), `clippy.toml` (thresholds, test allows, `msrv = "1.98.1"`), `deny.toml` (advisories, license allow-list, bans, crates.io only), `audit.toml`, `.cargo/config.toml` aliases, `.config/nextest.toml`.
+- `rustfmt.toml` (120 columns, 2 spaces), `clippy.toml` (thresholds, test allows, `msrv = "1.100"`), `deny.toml` (advisories, license allow-list, bans, crates.io only), `audit.toml`, `.cargo/config.toml` aliases, `.config/nextest.toml`.
 - Dev profile with `line-tables-only` debug info and optimized dependencies; release profile with LTO, one codegen unit, strip, and overflow checks; `build-override` keeps build scripts unstripped.
 - One gate, `just check`: format check, lint inheritance check, `cargo deny check`, `cargo audit`, `cargo machete`, clippy with `-D warnings` on all targets and features, and `cargo nextest run --workspace`. There is no `cargo test` fallback.
 - `tracing` only for logging; typed errors with `?`; no `unwrap`, `expect`, or `panic!` outside tests; `#[expect(..., reason = "...")]` over bare `allow`.
@@ -445,3 +445,4 @@ OpenIt is Apache-2.0. gpui-kit, gpui-component, gpui-base, and gpui-pre are Apac
 - 2026-10-28: Git changes: a text document that differs from `HEAD` shows a changes toggle (also View > Show Changes and Cmd/Ctrl+Shift+D) that covers the body with gpui-kit's read-only diff, side by side on windows at least 1100 px wide and one column below, and the nearby-files picker marks changed files. Git runs as the `git` binary off the UI thread; no git, no repository, or a failure means no toggle and no markers. Details in [Git diff](git-diff.md).
 - 2026-10-28: View > Diff Layout: Automatic, Side by Side, or Inline, persisted as `diff_layout`.
 - 2026-11-01: SVG images in Markdown documents render through OpenIt's bounded `resvg` path instead of a placeholder: a local SVG reads only its own directory, a remote one reads no local file.
+- 2026-12-12: MSRV 1.100. gpui-kit 0.13.0 (gpui-pre 0.3.16), resvg 0.49, hayro 0.10, jsonschema 0.66, notify 9, toml 1.2, and current dependencies; the duplicate resvg 0.45 and notify 8 copies leave the tree, and the lockfile clears the heapless, serde_json, and url advisories and the yanked serde, async-executor, and pin-project-lite releases. Windows open asynchronously (gpui's `open_window` returns a task). `.svgz` decoding sits behind resvg's `svgz` feature. resvg stays at 0.49 and ropey at 2.0.0-beta.1 because gpui still pins both.

@@ -7,7 +7,7 @@ members = ["crates/core", "crates/app"]
 [workspace.package]
 version = "0.8.0"
 edition = "2024"
-rust-version = "1.98.1"
+rust-version = "1.100"
 license = "Apache-2.0"
 publish = false
 authors = ["Felipe Lima <felipe@ferreiradelima.com>"]
@@ -16,19 +16,19 @@ description = "Native single-file viewer and editor"
 
 [workspace.dependencies]
 openit-core = { path = "crates/core", version = "0.8.0" }
-url = "2"
+url = "2.5.9"
 psl = "2"
 percent-encoding = "2"
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 cargo-packager-updater = "0.2"
-serde_json = "1.0"
+serde_json = "1.0.157"
 # JSON, JSONC, and JSON5 with comments, trailing commas, and AST ranges. MIT.
-jsonc-parser = { version = "0.34.0", features = ["serde", "serde_json"] }
+jsonc-parser = { version = "0.34.2", features = ["serde", "serde_json"] }
 # JSON Schema validation. MIT. Defaults pull reqwest and aws-lc-rs.
-jsonschema = { version = "0.60.2", default-features = false }
+jsonschema = { version = "0.66.0", default-features = false }
 # CompletionItem types for EditorState::lsp_mut().completion_provider.
 lsp-types = "0.97.0"
-toml = "1.1"
+toml = "1.2"
 # Session identity for drafts. v4 is random; serde carries it through draft files.
 uuid = { version = "1.29", features = ["v4", "serde"] }
 # GPUI plus gpui-component editor and Markdown surfaces. tree-sitter-languages
@@ -44,42 +44,46 @@ image = { version = "0.25", default-features = false, features = [
   "tga",
   "pnm",
 ] }
-gpui-kit = { version = "0.8.1", features = ["tree-sitter-languages"] }
-# The version gpui-pre 0.3.10 already resolves, so the tree keeps one copy.
-# Static rendering only: no scripts, no animation, no network.
-resvg = { version = "0.46", default-features = false, features = [
+gpui-kit = { version = "0.13.0", features = ["tree-sitter-languages"] }
+# The version gpui-pre 0.3.16 already resolves, so the tree keeps one copy.
+# Static rendering only: no scripts, no animation, no network. `svgz` decodes
+# gzip-compressed SVG.
+resvg = { version = "0.49", default-features = false, features = [
   "text",
   "system-fonts",
   "memmap-fonts",
   "raster-images",
+  "svgz",
 ] }
-# Exact pin mirroring gpui-base 0.8.1, so `EditorState::text()` and core
+# Exact pin mirroring gpui-base 0.13.0, so `EditorState::text()` and core
 # snapshots are one type and share structure instead of copying.
 ropey = { version = "=2.0.0-beta.1", features = ["metric_chars", "metric_lines_lf", "metric_utf16"] }
 # Pure-Rust PDF rasterizer, CPU only. Default features embed the fourteen
 # standard fonts and the predefined CMaps, so rendering needs nothing from the
 # system and nothing is bundled per platform.
-hayro = "0.8"
+hayro = "0.10"
 # Pure-Rust PDF text extraction and Markdown conversion. Default features only:
 # no OCR, no PDFium.
 pdf-inspector = "1"
 # Folding for PDF search: NFKD splits ligatures, combining marks drop out.
 unicode-normalization = "0.1"
+# Inflates `.svgz` headers to read their size; resvg already uses it.
+flate2 = "1.1"
 thiserror = "2.0"
 dirs = "7"
 rust-embed = "8"
 sha2 = "0.11"
 # CC0-1.0; macOS uses FSEvents and Linux uses inotify.
-notify = "8.2"
+notify = "9.0"
 async-channel = "2.5"
 # Fuzzy ranking for nearby files. MPL-2.0, already allowed in deny.toml.
 nucleo-matcher = "0.3"
 futures = "0.3"
-reqwest_client = { package = "gpui-pre-reqwest-client", version = "0.3.10" }
+reqwest_client = { package = "gpui-pre-reqwest-client", version = "0.3.16" }
 tempfile = "3.27"
 tracing = "0.1"
 # Unix domain socket on macOS and Linux, named pipe on Windows, one API.
-interprocess = "2.4.7"
+interprocess = "2.4.11"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 # Line tables keep panic and backtrace locations for workspace code and drop the

@@ -19,7 +19,7 @@
 
 ## Code and local rules
 
-- Use Rust edition 2024 and MSRV 1.98.1 (`rust-version` in the root `Cargo.toml`).
+- Use Rust edition 2024 and MSRV 1.100 (`rust-version` in the root `Cargo.toml`).
 - Quality bar: `docs/rust-quality.md`. Machine configuration: root `[workspace.lints]`, `rustfmt.toml`, `clippy.toml`, `deny.toml`. Every crate sets `[lints] workspace = true`.
 - `just check` is the only completion gate. Do not weaken lints or deny gates to land a change.
 - No `unwrap`, `expect`, or `panic!` outside tests. `tracing` only; no `println!` in non-test code.

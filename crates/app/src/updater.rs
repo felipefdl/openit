@@ -320,17 +320,7 @@ struct UpdateDialog {
 impl Global for UpdateDialog {}
 
 fn open_dialog(cx: &mut App) {
-  if let Some((handle, view)) = cx
-    .try_global::<UpdateDialog>()
-    .and_then(|state| state.active.as_ref())
-    .and_then(|(handle, view)| view.upgrade().map(|view| (*handle, view)))
-    && handle
-      .update(cx, |_, window, cx| {
-        view.update(cx, |view, cx| view.focus(window, cx));
-        window.activate_window();
-      })
-      .is_ok()
-  {
+  if focus_active_dialog(cx) {
     return;
   }
   if let Some(handle) = cx.active_window()
@@ -343,12 +333,34 @@ fn open_dialog(cx: &mut App) {
       return;
     }
   }
-  crate::window::open_empty_window(cx);
-  for handle in cx.windows() {
-    if show_dialog_in(handle, cx) {
-      return;
+  // A second request made while this window opens joins the same open and
+  // finds the modal the first one showed.
+  let opening = crate::window::open_empty_window(cx);
+  cx.spawn(async move |cx| {
+    if let Some(handle) = opening.await
+      && !cx.update(|cx| focus_active_dialog(cx) || show_dialog_in(handle, cx))
+    {
+      tracing::error!("the Updates modal could not open in the new window");
     }
-  }
+  })
+  .detach();
+}
+
+/// Focus the Updates modal already open somewhere, if any.
+fn focus_active_dialog(cx: &mut App) -> bool {
+  let Some((handle, view)) = cx
+    .try_global::<UpdateDialog>()
+    .and_then(|state| state.active.as_ref())
+    .and_then(|(handle, view)| view.upgrade().map(|view| (*handle, view)))
+  else {
+    return false;
+  };
+  handle
+    .update(cx, |_, window, cx| {
+      view.update(cx, |view, cx| view.focus(window, cx));
+      window.activate_window();
+    })
+    .is_ok()
 }
 
 fn show_dialog_in(handle: gpui_kit::AnyWindowHandle, cx: &mut App) -> bool {
@@ -836,7 +848,8 @@ mod tests {
     cx.update(|cx| {
       cx.on_action(|_: &crate::actions::CheckForUpdates, cx| check_from_menu(cx));
     });
-    cx.update(crate::window::open_empty_window);
+    cx.update(|cx| crate::window::open_empty_window(cx).detach());
+    cx.run_until_parked();
     let host = cx.windows()[0];
     let original_focus = host.update(cx, |_, window, cx| window.focused(cx)).unwrap();
     cx.dispatch_action(host, crate::actions::CheckForUpdates);
@@ -902,6 +915,7 @@ mod tests {
     init_updater(cx, FakeOps::available());
     cx.update(|cx| SettingsStore::set_path(cx, path.clone()));
     cx.update(open_dialog);
+    cx.run_until_parked();
     cx.update(|cx| {
       active_dialog(cx)
         .expect("Updates modal")
@@ -909,5 +923,18 @@ mod tests {
     });
     cx.run_until_parked();
     assert!(Settings::load(&path).unwrap().auto_check_updates);
+  }
+
+  #[gpui_kit::test]
+  #[expect(clippy::needless_pass_by_ref_mut, reason = "gpui-kit test harness")]
+  fn two_update_checks_with_no_window_share_one_new_window(cx: &mut TestAppContext) {
+    init_updater(cx, FakeOps::available());
+    cx.update(open_dialog);
+    cx.update(open_dialog);
+    cx.run_until_parked();
+    cx.update(|cx| {
+      assert_eq!(cx.windows().len(), 1, "the second check joins the pending window");
+      assert!(active_dialog(cx).is_some());
+    });
   }
 }

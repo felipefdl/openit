@@ -17,7 +17,7 @@ This document is the human-readable contract. Machine configuration lives in:
 | Field | Value |
 |-------|-------|
 | Edition | 2024 |
-| MSRV | 1.98.1 through `rust-version` in the workspace |
+| MSRV | 1.100 through `rust-version` in the workspace |
 | Workspace | Virtual root `Cargo.toml`, resolver `"3"` |
 | Layout | `crates/core` for the document library and `crates/app` for the GPUI application |
 | Format | `cargo fmt --all` against `rustfmt.toml` |

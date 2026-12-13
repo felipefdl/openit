@@ -835,13 +835,19 @@ fn run_app(paths: Vec<PathBuf>) {
     } else {
       tracing::error!("no writable location for drafts; opening documents without recovery");
       if paths.is_empty() {
-        open_empty_window(cx);
+        // URLs that arrived early fill the empty window, so release them once it exists.
+        let opening = open_empty_window(cx);
+        cx.spawn(async move |cx| {
+          opening.await;
+          cx.update(crate::open_urls::startup_ready);
+        })
+        .detach();
       } else {
         for path in paths {
           open_document_window(path, cx);
         }
+        crate::open_urls::startup_ready(cx);
       }
-      crate::open_urls::startup_ready(cx);
     }
     cx.activate(true);
     match reqwest_client::ReqwestClient::user_agent(&format!("openit/{}", env!("CARGO_PKG_VERSION"))) {

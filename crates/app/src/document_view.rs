@@ -822,7 +822,7 @@ impl DocumentView {
     if let Some(editor) = &self.editor {
       return editor.clone();
     }
-    let text = self.initial_text.take().map(|rope| rope_to_string(&rope)).unwrap_or_default();
+    let text = self.initial_text.take().map_or_default(|rope| rope_to_string(&rope));
     let language = Some(self.language());
     let family = self.json_family();
     let cache = self.schema_cache.clone();

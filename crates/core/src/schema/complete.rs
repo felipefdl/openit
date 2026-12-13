@@ -137,10 +137,7 @@ fn property_items(documents: &SchemaDocuments, text: &str, cursor: &Cursor) -> V
     return Vec::new();
   };
   let replace = cursor.replace;
-  let present = cursor
-    .object_start
-    .map(|start| sibling_keys(text, start, replace))
-    .unwrap_or_default();
+  let present = cursor.object_start.map_or_default(|start| sibling_keys(text, start, replace));
   let colon_follows = text.get(replace.end..).is_some_and(|rest| rest.trim_start().starts_with(':'));
   let mut names = BTreeSet::new();
   let mut items = Vec::new();

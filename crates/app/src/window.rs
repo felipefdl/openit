@@ -4,10 +4,12 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use futures::FutureExt as _;
+use futures::future::Shared;
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
-  AnyWindowHandle, App, AppContext, Bounds, Pixels, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
-  point, px, size,
+  AnyWindowHandle, App, AppContext, Bounds, Entity, Global, Pixels, Render, SharedString, Task, TitlebarOptions,
+  Window, WindowBounds, WindowOptions, point, px, size,
 };
 use openit_core::document::{load_image, load_pdf, load_text};
 use openit_core::kind::{DocumentKind, detect, sniff_text};
@@ -32,8 +34,7 @@ fn path_identity(path: PathBuf) -> PathBuf {
 fn document_title(path: Option<&Path>) -> SharedString {
   path
     .and_then(Path::file_name)
-    .map(|name| name.to_string_lossy().into_owned())
-    .unwrap_or_default()
+    .map_or_default(|name| name.to_string_lossy().into_owned())
     .into()
 }
 
@@ -92,6 +93,36 @@ fn document_window_options(title: SharedString, cx: &mut App) -> WindowOptions {
   }
 }
 
+/// Open a window whose root `build` makes. The task resolves to the window once
+/// it exists, or `None` when it could not open (logged).
+///
+/// `App::open_window` only schedules the window, and dropping the task before
+/// it resolves cancels the open: await it, or detach it when nothing waits.
+pub(crate) fn open_root_window<V: Render>(
+  options: WindowOptions,
+  build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+  cx: &mut App,
+) -> Task<Option<AnyWindowHandle>> {
+  let opening = cx.open_window(options, build);
+  cx.spawn(async move |_| match opening.await {
+    Ok(handle) => Some(handle.into()),
+    Err(error) => {
+      tracing::error!(%error, "window open failed");
+      None
+    },
+  })
+}
+
+/// Open a document window titled `title`, cascaded from the frontmost one.
+fn open_document_root<V: Render>(
+  title: SharedString,
+  build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+  cx: &mut App,
+) -> Task<Option<AnyWindowHandle>> {
+  let options = document_window_options(title, cx);
+  open_root_window(options, build, cx)
+}
+
 /// Read `path` and open it in a new window. A file no reader accepts goes to
 /// the system's default application instead.
 #[allow(
@@ -112,25 +143,19 @@ pub fn open_document_window(path: PathBuf, cx: &mut App) {
   let load_path = path.clone();
   cx.spawn(async move |cx| {
     let result = cx.background_spawn(async move { load_text(&load_path) }).await;
-    let update_result = cx.update(|cx| match result {
+    match result {
       Ok(loaded) => {
-        let title = document_title(Some(&path));
-        let options = document_window_options(title, cx);
-        let opened = cx
-          .open_window(options, move |window, cx| {
-            cx.new(|cx| DocumentView::open(path, loaded, SessionId::new(), window, cx))
-          })
-          .map(|_| ());
-        crate::handoff::settled(cx);
-        opened
+        cx.update(|cx| {
+          open_document_root(
+            document_title(Some(&path)),
+            move |window, cx| cx.new(|cx| DocumentView::open(path, loaded, SessionId::new(), window, cx)),
+            cx,
+          )
+        })
+        .await;
+        cx.update(crate::handoff::settled);
       },
-      Err(error) => {
-        crate::handoff::failed(&path, &error, cx);
-        Ok(())
-      },
-    });
-    if let Err(error) = update_result {
-      tracing::error!(%error, "window open failed");
+      Err(error) => cx.update(|cx| crate::handoff::failed(&path, &error, cx)),
     }
   })
   .detach();
@@ -207,19 +232,27 @@ fn window_holding_path(cx: &mut App, path: &Path, except: Option<AnyWindowHandle
 )]
 pub fn apply_open_request(paths: Vec<PathBuf>, cx: &mut App) {
   crate::handoff::started(cx);
-  apply_open_request_inner(paths, cx);
-  crate::handoff::settled(cx);
+  match apply_open_request_inner(paths, cx) {
+    // Settle once the empty window exists, so the handoff never counts it missing.
+    Some(opening) => cx
+      .spawn(async move |cx| {
+        opening.await;
+        cx.update(crate::handoff::settled);
+      })
+      .detach(),
+    None => crate::handoff::settled(cx),
+  }
 }
 
+/// The opening of a new empty window, when the request needs one.
 #[allow(
   clippy::needless_pass_by_ref_mut,
   reason = "GPUI schedules work from a mutable application callback"
 )]
-fn apply_open_request_inner(paths: Vec<PathBuf>, cx: &mut App) {
+fn apply_open_request_inner(paths: Vec<PathBuf>, cx: &mut App) -> Option<Task<Option<AnyWindowHandle>>> {
   cx.activate(true);
   if paths.is_empty() {
-    focus_or_open_empty(cx);
-    return;
+    return focus_or_open_empty(cx);
   }
   let mut paths = paths.into_iter();
   if let Some(first) = paths.next() {
@@ -233,6 +266,7 @@ fn apply_open_request_inner(paths: Vec<PathBuf>, cx: &mut App) {
     }
     open_document_window(path, cx);
   }
+  None
 }
 
 fn open_or_fill(path: PathBuf, cx: &mut App) {
@@ -260,24 +294,42 @@ fn empty_window(cx: &mut App) -> Option<AnyWindowHandle> {
   None
 }
 
-fn focus_or_open_empty(cx: &mut App) {
+fn focus_or_open_empty(cx: &mut App) -> Option<Task<Option<AnyWindowHandle>>> {
   if let Some(handle) = empty_window(cx) {
     let _ = handle.update(cx, |_, window, _| window.activate_window());
-    return;
+    return None;
   }
-  open_empty_window(cx);
+  Some(open_empty_window(cx))
 }
 
-/// Open one empty window titled OpenIt.
-#[allow(
-  clippy::needless_pass_by_ref_mut,
-  reason = "GPUI schedules work from a mutable application callback"
-)]
-pub fn open_empty_window(cx: &mut App) {
-  let options = document_window_options("OpenIt".into(), cx);
-  if let Err(error) = cx.open_window(options, |window, cx| cx.new(|cx| EmptyView::new(window, cx))) {
-    tracing::error!(%error, "window open failed");
-  }
+/// The empty window being opened, shared so a request made before it exists
+/// waits for it instead of opening another. Cleared once the open finishes.
+#[derive(Default)]
+struct PendingEmptyWindow(Option<Shared<Task<Option<AnyWindowHandle>>>>);
+
+impl Global for PendingEmptyWindow {}
+
+/// Open one empty window titled OpenIt, or join the one already opening.
+///
+/// The task resolves to the window once it exists, or `None` when it could not
+/// open. The open itself runs to completion whether or not the task is awaited.
+pub fn open_empty_window(cx: &mut App) -> Task<Option<AnyWindowHandle>> {
+  let joined = cx.try_global::<PendingEmptyWindow>().and_then(|pending| pending.0.clone());
+  let pending = joined.unwrap_or_else(|| start_empty_window(cx));
+  cx.spawn(async move |_| pending.await)
+}
+
+fn start_empty_window(cx: &mut App) -> Shared<Task<Option<AnyWindowHandle>>> {
+  let opening = open_document_root("OpenIt".into(), |window, cx| cx.new(|cx| EmptyView::new(window, cx)), cx);
+  let pending = cx
+    .spawn(async move |cx| {
+      let handle = opening.await;
+      cx.update(|cx| cx.default_global::<PendingEmptyWindow>().0 = None);
+      handle
+    })
+    .shared();
+  cx.default_global::<PendingEmptyWindow>().0 = Some(pending.clone());
+  pending
 }
 
 /// Dock or launcher reopen: open an empty window only when none are open.
@@ -289,7 +341,7 @@ pub fn open_empty_window(cx: &mut App) {
 )]
 pub fn on_reopen(cx: &mut App) {
   if cx.windows().is_empty() {
-    open_empty_window(cx);
+    open_empty_window(cx).detach();
   }
 }
 
@@ -441,24 +493,19 @@ fn open_image_window(path: PathBuf, cx: &mut App) {
         Ok::<_, openit_core::Error>((loaded, decoded))
       })
       .await;
-    let update_result = cx.update(|cx| match result {
+    match result {
       Ok((loaded, decoded)) => {
-        let options = document_window_options(document_title(Some(&path)), cx);
-        let opened = cx
-          .open_window(options, move |window, cx| {
-            cx.new(|cx| ImageView::open(path, loaded, decoded, SessionId::new(), window, cx))
-          })
-          .map(|_| ());
-        crate::handoff::settled(cx);
-        opened
+        cx.update(|cx| {
+          open_document_root(
+            document_title(Some(&path)),
+            move |window, cx| cx.new(|cx| ImageView::open(path, loaded, decoded, SessionId::new(), window, cx)),
+            cx,
+          )
+        })
+        .await;
+        cx.update(crate::handoff::settled);
       },
-      Err(error) => {
-        crate::handoff::failed(&path, &error, cx);
-        Ok(())
-      },
-    });
-    if let Err(error) = update_result {
-      tracing::error!(%error, "window open failed");
+      Err(error) => cx.update(|cx| crate::handoff::failed(&path, &error, cx)),
     }
   })
   .detach();
@@ -474,22 +521,19 @@ fn open_pdf_window(path: PathBuf, cx: &mut App) {
   let load_path = path.clone();
   cx.spawn(async move |cx| {
     let result = cx.background_spawn(async move { load_pdf(&load_path) }).await;
-    let update_result = cx.update(|cx| match result {
+    match result {
       Ok(loaded) => {
-        let options = document_window_options(document_title(Some(&path)), cx);
-        let opened = cx
-          .open_window(options, move |window, cx| cx.new(|cx| PdfView::open(path, loaded, window, cx)))
-          .map(|_| ());
-        crate::handoff::settled(cx);
-        opened
+        cx.update(|cx| {
+          open_document_root(
+            document_title(Some(&path)),
+            move |window, cx| cx.new(|cx| PdfView::open(path, loaded, window, cx)),
+            cx,
+          )
+        })
+        .await;
+        cx.update(crate::handoff::settled);
       },
-      Err(error) => {
-        crate::handoff::failed(&path, &error, cx);
-        Ok(())
-      },
-    });
-    if let Err(error) = update_result {
-      tracing::error!(%error, "window open failed");
+      Err(error) => cx.update(|cx| crate::handoff::failed(&path, &error, cx)),
     }
   })
   .detach();
@@ -519,72 +563,70 @@ pub fn open_clipboard_image_window(image: gpui_kit::Image, cx: &mut App) {
     let converted = cx
       .background_spawn(async move { openit_core::raster::to_png(&image.bytes) })
       .await;
-    let update_result = cx.update(|cx| match converted {
-      Ok((bytes, width, height)) => {
-        if let Some(empty) = empty_window(cx) {
-          return cx.update_window(empty, |_, window, cx| {
-            window.replace_root(cx, |window, cx| ImageView::from_clipboard(bytes, (width, height), window, cx));
-            window.set_window_title("Untitled");
-          });
-        }
-        let options = document_window_options("Untitled".into(), cx);
-        cx.open_window(options, move |window, cx| {
-          cx.new(|cx| ImageView::from_clipboard(bytes, (width, height), window, cx))
-        })
-        .map(|_| ())
-      },
+    let (bytes, width, height) = match converted {
+      Ok(converted) => converted,
       Err(error) => {
         tracing::error!(%error, "the clipboard image could not be read");
-        Ok(())
+        return;
       },
-    });
-    if let Err(error) = update_result {
-      tracing::error!(%error, "window open failed");
+    };
+    if let Some(empty) = cx.update(empty_window) {
+      let replaced = cx.update(|cx| {
+        cx.update_window(empty, |_, window, cx| {
+          window.replace_root(cx, |window, cx| ImageView::from_clipboard(bytes, (width, height), window, cx));
+          window.set_window_title("Untitled");
+        })
+      });
+      if let Err(error) = replaced {
+        tracing::error!(%error, "the empty window could not be filled");
+      }
+      return;
     }
+    cx.update(|cx| {
+      open_document_root(
+        "Untitled".into(),
+        move |window, cx| cx.new(|cx| ImageView::from_clipboard(bytes, (width, height), window, cx)),
+        cx,
+      )
+    })
+    .await;
   })
   .detach();
 }
 
-/// Open a recovered draft in its own window. The file is not read.
-#[allow(
-  clippy::needless_pass_by_ref_mut,
-  reason = "GPUI schedules work from a mutable application callback"
-)]
-pub fn open_draft_window(mut draft: Draft, cx: &mut App) {
+/// Open a recovered draft, filling an empty window when one exists. The file is
+/// not read. A new window comes back as its opening, which resolves once it exists.
+fn open_draft(mut draft: Draft, cx: &mut App) -> Option<Task<Option<AnyWindowHandle>>> {
   if let Some(path) = draft.path.as_mut() {
     *path = path_identity(path.clone());
   }
   let title = document_title(draft.path.as_deref());
   if let Some(empty) = empty_window(cx) {
     let _ = empty.update(cx, |_, window, cx| restore_draft(draft, &title, window, cx));
-    return;
+    return None;
   }
-  let options = document_window_options(title, cx);
-  let result = if draft.image.is_some() {
-    let Some(store) = cx.global::<Recovery>().0.clone() else {
-      tracing::error!("no recovery store; the image draft cannot be reopened");
-      return;
-    };
-    match store.read_blob(draft.session) {
-      Ok(bytes) => cx
-        .open_window(options, move |window, cx| {
-          cx.new(|cx| ImageView::restore(draft, bytes, window, cx))
-        })
-        .map(|_| ()),
-      Err(error) => {
-        tracing::error!(%error, "image draft pixels could not be read");
-        return;
-      },
-    }
-  } else {
+  if draft.image.is_none() {
     let kind = draft.path.as_deref().map_or(DocumentKind::Text { language: None }, detect);
-    cx.open_window(options, move |window, cx| {
-      cx.new(|cx| DocumentView::restore(draft, kind, window, cx))
-    })
-    .map(|_| ())
+    return Some(open_document_root(
+      title,
+      move |window, cx| cx.new(|cx| DocumentView::restore(draft, kind, window, cx)),
+      cx,
+    ));
+  }
+  let Some(store) = cx.global::<Recovery>().0.clone() else {
+    tracing::error!("no recovery store; the image draft cannot be reopened");
+    return None;
   };
-  if let Err(error) = result {
-    tracing::error!(%error, "window open failed");
+  match store.read_blob(draft.session) {
+    Ok(bytes) => Some(open_document_root(
+      title,
+      move |window, cx| cx.new(|cx| ImageView::restore(draft, bytes, window, cx)),
+      cx,
+    )),
+    Err(error) => {
+      tracing::error!(%error, "image draft pixels could not be read");
+      None
+    },
   }
 }
 
@@ -631,17 +673,17 @@ pub fn open_untitled_text(text: String, cx: &mut App) {
     });
     return;
   }
-  let options = document_window_options("Untitled".into(), cx);
-  if let Err(error) = cx.open_window(options, move |window, cx| {
-    cx.new(|cx| DocumentView::from_clipboard(draft, kind, window, cx))
-  }) {
-    tracing::error!(%error, "window open failed");
-  }
+  open_document_root(
+    "Untitled".into(),
+    move |window, cx| cx.new(|cx| DocumentView::from_clipboard(draft, kind, window, cx)),
+    cx,
+  )
+  .detach();
 }
 
 /// With no command-line paths, open an empty window immediately, then restore
-/// drafts into it. With paths, restore drafts first and skip paths that already
-/// have a recovered draft.
+/// drafts into it once it exists. With paths, restore drafts first and skip
+/// paths that already have a recovered draft.
 #[allow(
   clippy::needless_pass_by_ref_mut,
   reason = "GPUI schedules work from a mutable application callback"
@@ -652,39 +694,45 @@ pub fn open_startup_windows(store: &RecoveryStore, paths: Vec<PathBuf>, cx: &mut
   // Held until every startup window is dispatched, so a handoff cannot decide
   // the launch is empty while drafts are still being listed.
   crate::handoff::started(cx);
-  let fill_empty = paths.is_empty();
-  if fill_empty {
-    open_empty_window(cx);
-  }
+  let empty = paths.is_empty().then(|| open_empty_window(cx));
+  let listing = cx.background_spawn(async move { store.list() });
   cx.spawn(async move |cx| {
-    let result = cx.background_spawn(async move { store.list() }).await;
-    cx.update(|cx| {
-      let mut identities = HashSet::new();
-      let mut opened = fill_empty;
-      match result {
-        Ok(drafts) => {
-          for draft in drafts {
-            let identity = draft.path.as_ref().map(|path| path_identity(path.clone()));
-            if let Some(identity) = identity.as_ref()
-              && !identities.insert(identity.clone())
-            {
-              continue;
-            }
-            open_draft_window(draft, cx);
-            opened = true;
+    // The first draft fills the empty window, so it must exist before drafts restore.
+    let mut shown = match empty {
+      Some(empty) => empty.await.is_some(),
+      None => false,
+    };
+    let mut identities = HashSet::new();
+    match listing.await {
+      Ok(drafts) => {
+        for draft in drafts {
+          let identity = draft.path.as_ref().map(|path| path_identity(path.clone()));
+          if let Some(identity) = identity
+            && !identities.insert(identity)
+          {
+            continue;
           }
-        },
-        Err(error) => tracing::error!(%error, "could not list drafts"),
-      }
+          // Awaited so the handoff settles below only once the restored windows exist.
+          if let Some(opening) = cx.update(|cx| open_draft(draft, cx)) {
+            opening.await;
+          }
+          shown = true;
+        }
+      },
+      Err(error) => tracing::error!(%error, "could not list drafts"),
+    }
+    cx.update(|cx| {
       for path in paths {
         if identities.insert(path.clone()) {
           open_document_window(path, cx);
-          opened = true;
+          shown = true;
         }
       }
-      if !opened {
-        open_empty_window(cx);
-      }
+    });
+    if !shown {
+      cx.update(open_empty_window).await;
+    }
+    cx.update(|cx| {
       crate::handoff::settled(cx);
       crate::open_urls::startup_ready(cx);
     });
@@ -738,6 +786,11 @@ mod tests {
 
   fn handed_off(recorded: &Arc<Mutex<Vec<PathBuf>>>) -> Vec<PathBuf> {
     recorded.lock().unwrap_or_else(PoisonError::into_inner).clone()
+  }
+
+  fn open_empty(cx: &mut TestAppContext) {
+    cx.update(|cx| open_empty_window(cx).detach());
+    cx.run_until_parked();
   }
 
   #[gpui_kit::test]
@@ -898,7 +951,6 @@ mod tests {
       .unwrap();
 
     cx.update(|cx| open_startup_windows(&store, Vec::new(), cx));
-    assert_eq!(cx.windows().len(), 1, "an empty window opens before drafts are listed");
     cx.run_until_parked();
     assert_eq!(cx.windows().len(), 1);
     cx.update(|cx| {
@@ -1057,7 +1109,6 @@ mod tests {
     let store = RecoveryStore::open(dir.path().join("drafts")).unwrap();
 
     cx.update(|cx| open_startup_windows(&store, Vec::new(), cx));
-    assert_eq!(cx.windows().len(), 1, "an empty window opens before drafts are listed");
     cx.run_until_parked();
 
     assert_eq!(cx.windows().len(), 1);
@@ -1073,7 +1124,7 @@ mod tests {
   #[gpui_kit::test]
   fn an_open_request_fills_the_empty_window_and_a_second_opens_another(cx: &mut TestAppContext) {
     init_app(cx);
-    cx.update(open_empty_window);
+    open_empty(cx);
     let empty = cx.windows().into_iter().next().expect("one empty window");
     let dir = tempfile::tempdir().unwrap();
     let first = dir.path().join("a.txt");
@@ -1102,6 +1153,7 @@ mod tests {
     init_app(cx);
     assert!(cx.windows().is_empty(), "{:?}", cx.windows());
     cx.update(on_reopen);
+    cx.run_until_parked();
     assert_eq!(cx.windows().len(), 1);
     assert!(
       cx.windows()
@@ -1112,14 +1164,30 @@ mod tests {
     );
 
     cx.update(on_reopen);
+    cx.run_until_parked();
     assert_eq!(cx.windows().len(), 1, "reopen with a window open does nothing");
+  }
+
+  #[gpui_kit::test]
+  fn two_reopens_before_the_window_exists_open_one_window(cx: &mut TestAppContext) {
+    init_app(cx);
+    cx.update(on_reopen);
+    cx.update(on_reopen);
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1, "the second reopen joins the pending open");
+
+    close_last_window(cx);
+    cx.run_until_parked();
+    cx.update(on_reopen);
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1, "a finished open does not block the next one");
   }
 
   #[gpui_kit::test]
   fn closing_the_last_window_follows_the_platform(cx: &mut TestAppContext) {
     init_app(cx);
     cx.update(crate::install_last_window_quit);
-    cx.update(open_empty_window);
+    open_empty(cx);
     assert_eq!(cx.windows().len(), 1);
 
     close_last_window(cx);
@@ -1130,6 +1198,7 @@ mod tests {
     assert_eq!(quit, !cfg!(target_os = "macos"));
     if !quit {
       cx.update(on_reopen);
+      cx.run_until_parked();
       assert_eq!(cx.windows().len(), 1, "dock reopen still opens an empty window");
     }
   }
@@ -1138,7 +1207,7 @@ mod tests {
   fn closing_the_last_window_while_an_open_is_in_flight_does_not_quit(cx: &mut TestAppContext) {
     init_app(cx);
     cx.update(crate::install_last_window_quit);
-    cx.update(open_empty_window);
+    open_empty(cx);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a.txt");
     fs::write(&path, "text").unwrap();
