@@ -1140,7 +1140,11 @@ mod tests {
     cx.run_until_parked();
     let mut visual = gpui_kit::VisualTestContext::from_window(cx.windows()[0], cx);
     for key in ["space", "enter"] {
-      visual.simulate_keystrokes("tab");
+      visual.simulate_keystrokes(if crate::title_bar::MENU_BUTTON {
+        "tab tab"
+      } else {
+        "tab"
+      });
       visual.update(gpui_kit::test::TestWindowExt::render_frame);
       let keystroke = gpui_kit::Keystroke::parse(key).unwrap();
       visual.simulate_event(gpui_kit::KeyDownEvent {

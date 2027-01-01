@@ -23,6 +23,10 @@ use gpui_kit::{
 
 use crate::actions::{CloseWindow, OpenMenu};
 
+/// Windows and Linux have no system menu bar, so the title bar holds the menus
+/// in a button that is also the first Tab stop.
+pub(crate) const MENU_BUTTON: bool = !cfg!(target_os = "macos");
+
 #[derive(Default)]
 struct TitleOverlays {
   menus: HashMap<WindowId, Entity<PopupMenu>>,
@@ -187,7 +191,7 @@ pub(crate) fn title_bar(cx: &App) -> TitleRow {
       .border_0()
       .bg(cx.theme().background)
       .on_close_window(|_, window, cx| window.dispatch_action(Box::new(CloseWindow), cx)),
-    menu_button: !cfg!(target_os = "macos"),
+    menu_button: MENU_BUTTON,
     children: Vec::new(),
   }
 }

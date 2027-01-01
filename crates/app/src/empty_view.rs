@@ -317,7 +317,11 @@ mod tests {
       }
     });
     let (_view, cx) = cx.add_window_view(EmptyView::new);
-    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes(if crate::title_bar::MENU_BUTTON {
+      "tab tab"
+    } else {
+      "tab"
+    });
     cx.update(gpui_kit::test::TestWindowExt::render_frame);
     let keystroke = gpui_kit::Keystroke::parse("enter").unwrap();
     cx.simulate_event(gpui_kit::KeyDownEvent {
