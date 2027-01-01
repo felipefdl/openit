@@ -5,7 +5,7 @@ resolver = "3"
 members = ["crates/core", "crates/app"]
 
 [workspace.package]
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.101"
 license = "Apache-2.0"
@@ -14,7 +14,7 @@ authors = ["Felipe Lima <felipe@ferreiradelima.com>"]
 repository = "https://github.com/felipefdl/openit"
 
 [workspace.dependencies]
-openit-core = { path = "crates/core", version = "0.9.0" }
+openit-core = { path = "crates/core", version = "0.10.0" }
 url = "2.5.9"
 psl = "2"
 percent-encoding = "2"
