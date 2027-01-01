@@ -2,7 +2,7 @@
 
 ## Purpose
 
-OpenIt uses whatever UI and monospace families gpui-kit picked. A Color Theme-style palette lists the fonts installed on the machine so those two families can be chosen and kept across theme changes.
+UI Font and Code Font default to gpui-kit's families. A Color Theme-style palette lists installed fonts and lets the user change or reset each family independently across theme changes.
 
 Extends [Theme](application-architecture.md#theme) and [Settings](application-architecture.md#windows-opening-and-the-shell).
 
@@ -10,7 +10,6 @@ Extends [Theme](application-architecture.md#theme) and [Settings](application-ar
 
 - In: two application-wide families, UI Font and Code Font; a `Command` palette per family listing `all_font_names()`; live preview; persist in `settings.toml`; apply on every color-theme switch; `View > Font` submenu; `Cmd/Ctrl+K` chords.
 - Out: font size, ligatures, loading a font file, per-window fonts, PDF and SVG fonts, a shipped catalog, comma-separated fallback strings, filtering the list to monospace, title bar buttons.
-- Later: font size, ligatures, loading a font file, a monospace-only Code list, title bar buttons.
 
 ## Stack
 
@@ -26,8 +25,7 @@ Extends [Theme](application-architecture.md#theme) and [Settings](application-ar
 - Re-apply fonts inside `apply_theme`: color configs today leave font fields default, so a theme switch would wipe a pick.
 - Same full list in both pickers: a name heuristic hides Menlo, SF Mono, and Consolas.
 - `View > Font` submenu, not two top-level items: View is already busy; `Appearance` is the same pattern.
-- Chords as well as the menu: native menus draw on macOS only in this gpui, so a menu cannot be the only door.
-- No title bar buttons: chrome stays compact, and Color Theme already took that slot.
+- The View menu and keyboard chords work on every platform. The title row stays reserved for document actions and the Windows and Linux menu button.
 - Live preview, Enter writes, Escape restores: same contract as Color Theme.
 - Two openers, one overlay type: each opener writes one key.
 - No `VISION.md` edit: this is a settings control, not a product-principle change.
@@ -45,7 +43,7 @@ Stop and report: font size, ligatures, loading a font file, per-window fonts, PD
 ### 1. Persist `[font]` in settings
 
 - New `[font]` table on the core `Settings` type, sibling of `[theme]`, with string keys `ui` and `code`.
-- Omit a key (or the whole table) to keep the gpui-kit default for that slot.
+- A blank or omitted key, or an omitted table, keeps the gpui-kit default for that slot. Settings writes blank values for default slots so both names remain editable.
 - An unknown family name is kept as written, same as an unknown theme id.
 - Done when:
   - round-trip TOML with both keys set: both values come back
@@ -66,11 +64,11 @@ Stop and report: font size, ligatures, loading a font file, per-window fonts, PD
 ### 3. Font picker overlay
 
 - After: 2
-- One `Command` overlay, two openers. Both lists are `all_font_names()`. The current font is preselected and scrolled into view on open. UI Enter writes `font.ui` only. Code Enter writes `font.code` only.
-- Moving the highlight applies the matching `Theme` field (debounced). Enter commits. Escape restores the saved pair and closes, even with a query typed.
+- One `Command` overlay, two prompts: `Select a UI font...` and `Select a code font...`. Both list System Default and all installed families. The current choice is checked, preselected, and scrolled into view. An unavailable configured family stays in the list as the current choice.
+- Typing, arrows, and hover preview the highlighted family. Enter saves only the chosen slot. System Default clears that slot. Escape closes even with a query typed and restores the saved pair.
 - Done when:
-  - UI Font opener: list is `all_font_names()`; Enter writes `font.ui` only
-  - Code Font opener: same names; Enter writes `font.code` only
+  - UI Font: choosing a family or System Default changes only `font.ui`
+  - Code Font: the same choices change only `font.code`
   - moving the highlight: matching `Theme` field changes; Escape restores the saved pair and closes
 
 ### 4. Entry points
@@ -115,3 +113,4 @@ Stop and report: font size, ligatures, loading a font file, per-window fonts, PD
 | 2026-09-12 | 3 | Shipped | `main` @ 67b774f |
 | 2026-09-12 | 4 | Shipped | `main` @ 67b774f |
 | 2026-09-12 | 5 | Shipped | `main` @ 67b774f |
+| 2027-01-01 | 1, 3, 4 | Updated | System Default resets one slot. Missing families stay checked. Typing, arrows, and hover preview the selection. |

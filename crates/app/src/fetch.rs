@@ -5,11 +5,13 @@ use std::{
   sync::{Mutex, MutexGuard, PoisonError},
 };
 
-use futures::{AsyncReadExt as _, future::BoxFuture};
-use gpui_kit::http_client::{
-  AsyncBody, HttpClient, HttpRequestExt as _, Method, RedirectPolicy, Request, Response, Url,
-};
+use std::time::Duration;
+
+use futures::future::BoxFuture;
 use openit_core::resource::{self, DomainFamily, Resolved};
+use url::Url;
+
+use crate::image_decode::MAX_IMAGE_BYTES;
 
 /// Fetches remote resources after the caller has checked their permission family.
 pub trait RemoteFetcher: Send + Sync + 'static {
@@ -17,20 +19,107 @@ pub trait RemoteFetcher: Send + Sync + 'static {
   fn fetch(&self, url: Url, family: DomainFamily) -> BoxFuture<'static, Result<Vec<u8>, FetchError>>;
 }
 
+/// One HTTP answer, before redirects are followed.
+#[derive(Clone)]
+struct Reply {
+  status: u16,
+  location: Option<String>,
+  body: Vec<u8>,
+}
+
+/// Sends one GET. It never follows a redirect, because every hop has to pass
+/// the permission check first.
+trait Transport: Send + Sync + 'static {
+  fn get(&self, url: Url) -> BoxFuture<'static, Result<Reply, FetchError>>;
+}
+
+/// The network, on the same `reqwest` the updater uses. It needs a Tokio
+/// reactor, which GPUI's executor is not, so requests run on one thread here.
+struct Network {
+  client: reqwest::Client,
+  runtime: tokio::runtime::Runtime,
+}
+
+impl Network {
+  fn new() -> Result<Self, String> {
+    let client = reqwest::Client::builder()
+      .user_agent(concat!("openit/", env!("CARGO_PKG_VERSION")))
+      .redirect(reqwest::redirect::Policy::none())
+      .connect_timeout(Duration::from_secs(10))
+      .read_timeout(Duration::from_secs(30))
+      .build()
+      .map_err(|error| error.to_string())?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+      .worker_threads(1)
+      .thread_name("openit-http")
+      .enable_all()
+      .build()
+      .map_err(|error| error.to_string())?;
+    Ok(Self { client, runtime })
+  }
+}
+
+impl Transport for Network {
+  fn get(&self, url: Url) -> BoxFuture<'static, Result<Reply, FetchError>> {
+    let request = self.client.get(url);
+    let reply = self.runtime.spawn(async move {
+      let response = request.send().await.map_err(transport_error)?;
+      let status = response.status().as_u16();
+      let location = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|location| location.to_str().ok())
+        .map(str::to_owned);
+      let body = if (200..300).contains(&status) {
+        read_body(response).await?
+      } else {
+        Vec::new()
+      };
+      Ok(Reply { status, location, body })
+    });
+    Box::pin(async move { reply.await.map_err(transport_error)? })
+  }
+}
+
+fn transport_error(error: impl std::fmt::Display) -> FetchError {
+  FetchError::Transport(error.to_string())
+}
+
+/// Read a body up to the image limit, so an endless one cannot fill memory.
+async fn read_body(mut response: reqwest::Response) -> Result<Vec<u8>, FetchError> {
+  let limit = usize::try_from(MAX_IMAGE_BYTES).unwrap_or(usize::MAX);
+  let mut body = Vec::new();
+  while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+    if body.len().saturating_add(chunk.len()) > limit {
+      return Err(FetchError::TooLarge);
+    }
+    body.extend_from_slice(&chunk);
+  }
+  Ok(body)
+}
+
 /// HTTP-backed implementation of [`RemoteFetcher`].
-pub struct HttpFetcher(Arc<dyn HttpClient>);
+///
+/// A network that could not start is kept as its reason, which every fetch
+/// then reports in the document that asked.
+pub struct HttpFetcher(Result<Arc<dyn Transport>, String>);
 
 impl HttpFetcher {
-  /// Creates a fetcher backed by `client`.
-  pub fn new(client: Arc<dyn HttpClient>) -> Self {
-    Self(client)
+  /// A fetcher on the network.
+  pub fn new() -> Self {
+    Self(Network::new().map(|network| -> Arc<dyn Transport> { Arc::new(network) }))
+  }
+
+  #[cfg(test)]
+  fn over(transport: Arc<dyn Transport>) -> Self {
+    Self(Ok(transport))
   }
 }
 
 impl RemoteFetcher for HttpFetcher {
   fn fetch(&self, url: Url, family: DomainFamily) -> BoxFuture<'static, Result<Vec<u8>, FetchError>> {
-    let client = Arc::clone(&self.0);
-    Box::pin(async move { fetch_remote(client, url, family).await })
+    let transport = self.0.clone().map_err(FetchError::Transport);
+    Box::pin(async move { fetch_remote(transport?, url, family).await })
   }
 }
 
@@ -69,36 +158,23 @@ impl std::fmt::Display for FetchError {
 const MAX_REDIRECT_HOPS: usize = 5;
 
 async fn fetch_remote(
-  client: Arc<dyn HttpClient>,
+  transport: Arc<dyn Transport>,
   mut current_url: Url,
   family: DomainFamily,
 ) -> Result<Vec<u8>, FetchError> {
   let mut redirect_hops = 0;
   loop {
-    let request = Request::builder()
-      .method(Method::GET)
-      .uri(current_url.as_str())
-      .follow_redirects(RedirectPolicy::NoFollow)
-      .body(AsyncBody::empty())
-      .map_err(|error| FetchError::Transport(error.to_string()))?;
-    let response = client
-      .send(request)
-      .await
-      .map_err(|error| FetchError::Transport(error.to_string()))?;
-
-    match response.status().as_u16() {
+    let reply = transport.get(current_url.clone()).await?;
+    match reply.status {
       301 | 302 | 303 | 307 | 308 => {
         if redirect_hops >= MAX_REDIRECT_HOPS {
           return Err(FetchError::TooManyRedirects);
         }
         redirect_hops += 1;
-        let Some(location) = response.headers().get("location") else {
+        let Some(location) = reply.location else {
           return Err(FetchError::Transport("redirect response missing Location header".to_owned()));
         };
-        let location = location.to_str().map_err(|error| FetchError::Transport(error.to_string()))?;
-        let next = current_url
-          .join(location)
-          .map_err(|error| FetchError::Transport(error.to_string()))?;
+        let next = current_url.join(&location).map_err(transport_error)?;
         let next_text = next.to_string();
         let next_host = next.host_str().map(str::to_owned);
         let resolved = resource::resolve(&next_text, None);
@@ -113,23 +189,10 @@ async fn fetch_remote(
         }
         current_url = next;
       },
-      200..=299 => return read_body(response).await,
+      200..=299 => return Ok(reply.body),
       status => return Err(FetchError::Status(status)),
     }
   }
-}
-
-async fn read_body(response: Response<AsyncBody>) -> Result<Vec<u8>, FetchError> {
-  let mut body = response.into_body().take(crate::image_decode::MAX_IMAGE_BYTES + 1);
-  let mut bytes = Vec::new();
-  body
-    .read_to_end(&mut bytes)
-    .await
-    .map_err(|error| FetchError::Transport(error.to_string()))?;
-  if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > crate::image_decode::MAX_IMAGE_BYTES {
-    return Err(FetchError::TooLarge);
-  }
-  Ok(bytes)
 }
 
 #[cfg(test)]
@@ -179,21 +242,19 @@ impl RemoteFetcher for FakeFetcher {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::image_decode::MAX_IMAGE_BYTES;
   use openit_core::resource::DomainFamily;
 
-  type ResponseFactory = Arc<dyn Fn(Request<AsyncBody>) -> Response<AsyncBody> + Send + Sync>;
-
-  struct TableHttpClient {
-    responses: HashMap<String, ResponseFactory>,
-    calls: Arc<Mutex<Vec<String>>>,
+  /// Answers from a table and records every URL asked for.
+  struct TableTransport {
+    replies: HashMap<String, Reply>,
+    calls: Mutex<Vec<String>>,
   }
 
-  impl TableHttpClient {
-    fn new(routes: impl IntoIterator<Item = (String, ResponseFactory)>) -> Arc<Self> {
+  impl TableTransport {
+    fn new(routes: impl IntoIterator<Item = (String, Reply)>) -> Arc<Self> {
       Arc::new(Self {
-        responses: routes.into_iter().collect(),
-        calls: Arc::new(Mutex::new(Vec::new())),
+        replies: routes.into_iter().collect(),
+        calls: Mutex::new(Vec::new()),
       })
     }
 
@@ -202,46 +263,65 @@ mod tests {
     }
   }
 
-  impl HttpClient for TableHttpClient {
-    fn user_agent(&self) -> Option<&gpui_kit::http_client::http::HeaderValue> {
-      None
-    }
-
-    fn proxy(&self) -> Option<&Url> {
-      None
-    }
-
-    fn send(&self, request: Request<AsyncBody>) -> BoxFuture<'static, gpui_kit::Result<Response<AsyncBody>>> {
-      let url = request.uri().to_string();
+  impl Transport for TableTransport {
+    fn get(&self, url: Url) -> BoxFuture<'static, Result<Reply, FetchError>> {
+      let url = url.to_string();
       lock(&self.calls).push(url.clone());
-      let response = self.responses.get(&url).map(|factory| factory(request));
-      Box::pin(
-        async move { response.ok_or_else(|| std::io::Error::other(format!("unexpected request: {url}")).into()) },
-      )
+      let reply = self.replies.get(&url).cloned();
+      Box::pin(async move { reply.ok_or_else(|| FetchError::Transport(format!("unexpected request: {url}"))) })
     }
   }
 
-  fn response(status: u16, location: Option<&str>, body: impl Into<Vec<u8>>) -> ResponseFactory {
-    let location = location.map(str::to_owned);
-    let body = body.into();
-    Arc::new(move |_request| {
-      let mut builder = Response::builder().status(status);
-      if let Some(location) = location.as_deref() {
-        builder = builder.header("location", location);
-      }
-      builder.body(AsyncBody::from(body.clone())).unwrap()
-    })
+  fn response(status: u16, location: Option<&str>, body: impl Into<Vec<u8>>) -> Reply {
+    Reply {
+      status,
+      location: location.map(str::to_owned),
+      body: body.into(),
+    }
+  }
+
+  /// Serve one HTTP answer on this machine and return its address.
+  fn serve_once(head: &'static str, body: Vec<u8>) -> Url {
+    use std::io::{Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!("http://{}/x", listener.local_addr().unwrap())).unwrap();
+    std::thread::spawn(move || {
+      let (mut stream, _) = listener.accept().unwrap();
+      let _ = stream.read(&mut [0; 4096]);
+      let _ = stream.write_all(head.as_bytes());
+      let _ = stream.write_all(&body);
+    });
+    url
+  }
+
+  #[test]
+  fn the_network_reports_a_redirect_instead_of_following_it() {
+    let url = serve_once(
+      "HTTP/1.1 302 Found\r\nLocation: https://evil.test/\r\nContent-Length: 0\r\n\r\n",
+      Vec::new(),
+    );
+    let reply = futures::executor::block_on(Network::new().unwrap().get(url)).unwrap();
+    assert_eq!((reply.status, reply.location.as_deref()), (302, Some("https://evil.test/")));
+  }
+
+  #[test]
+  fn the_network_stops_reading_at_the_image_limit() {
+    let body = vec![0; usize::try_from(MAX_IMAGE_BYTES + 1).unwrap()];
+    let url = serve_once("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", body);
+    let reply = futures::executor::block_on(Network::new().unwrap().get(url));
+    assert_eq!(reply.err(), Some(FetchError::TooLarge));
   }
 
   #[gpui_kit::test]
   async fn follows_redirects_inside_the_family(_cx: &mut gpui_kit::TestAppContext) {
     let start = "https://a.github.com/x";
     let middle = "https://b.github.com/y";
-    let client = TableHttpClient::new([
+    let client = TableTransport::new([
       (start.to_owned(), response(302, Some(middle), Vec::new())),
       (middle.to_owned(), response(200, None, b"ok".to_vec())),
     ]);
-    let fetcher = HttpFetcher::new(client.clone());
+    let fetcher = HttpFetcher::over(client.clone());
 
     let result = fetcher
       .fetch(Url::parse(start).unwrap(), DomainFamily::of_host("a.github.com"))
@@ -255,8 +335,8 @@ mod tests {
   async fn rejects_redirects_outside_the_family(_cx: &mut gpui_kit::TestAppContext) {
     let start = "https://a.github.com/x";
     let evil = "https://evil.test/y";
-    let client = TableHttpClient::new([(start.to_owned(), response(302, Some(evil), Vec::new()))]);
-    let fetcher = HttpFetcher::new(client.clone());
+    let client = TableTransport::new([(start.to_owned(), response(302, Some(evil), Vec::new()))]);
+    let fetcher = HttpFetcher::over(client.clone());
 
     let result = fetcher
       .fetch(Url::parse(start).unwrap(), DomainFamily::of_host("a.github.com"))
@@ -270,8 +350,8 @@ mod tests {
   async fn rejects_redirects_between_private_suffix_tenants(_cx: &mut gpui_kit::TestAppContext) {
     let start = "https://a.foo.appspot.com/x";
     let evil = "https://evil.appspot.com/y";
-    let client = TableHttpClient::new([(start.to_owned(), response(302, Some(evil), Vec::new()))]);
-    let fetcher = HttpFetcher::new(client.clone());
+    let client = TableTransport::new([(start.to_owned(), response(302, Some(evil), Vec::new()))]);
+    let fetcher = HttpFetcher::over(client.clone());
 
     let result = fetcher
       .fetch(Url::parse(start).unwrap(), DomainFamily::of_host("a.foo.appspot.com"))
@@ -290,8 +370,8 @@ mod tests {
         (current, response(302, Some(&next), Vec::new()))
       })
       .collect::<Vec<_>>();
-    let client = TableHttpClient::new(routes);
-    let fetcher = HttpFetcher::new(client.clone());
+    let client = TableTransport::new(routes);
+    let fetcher = HttpFetcher::over(client.clone());
 
     let result = fetcher
       .fetch(
@@ -306,24 +386,10 @@ mod tests {
   }
 
   #[gpui_kit::test]
-  async fn rejects_bodies_over_the_image_limit(_cx: &mut gpui_kit::TestAppContext) {
-    let start = "https://a.github.com/x";
-    let body = vec![0; usize::try_from(MAX_IMAGE_BYTES + 1).unwrap()];
-    let client = TableHttpClient::new([(start.to_owned(), response(200, None, body))]);
-    let fetcher = HttpFetcher::new(client);
-
-    let result = fetcher
-      .fetch(Url::parse(start).unwrap(), DomainFamily::of_host("a.github.com"))
-      .await;
-
-    assert_eq!(result, Err(FetchError::TooLarge));
-  }
-
-  #[gpui_kit::test]
   async fn returns_http_status_errors(_cx: &mut gpui_kit::TestAppContext) {
     let start = "https://a.github.com/x";
-    let client = TableHttpClient::new([(start.to_owned(), response(404, None, Vec::new()))]);
-    let fetcher = HttpFetcher::new(client);
+    let client = TableTransport::new([(start.to_owned(), response(404, None, Vec::new()))]);
+    let fetcher = HttpFetcher::over(client);
 
     let result = fetcher
       .fetch(Url::parse(start).unwrap(), DomainFamily::of_host("a.github.com"))

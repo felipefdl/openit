@@ -163,12 +163,8 @@ fn collect(
       for property in &object.properties {
         let name = property.name.as_str();
         let child = append_pointer(pointer, name);
-        let key_range = match &property.name {
-          jsonc_parser::ast::ObjectPropName::String(lit) => lit.range,
-          jsonc_parser::ast::ObjectPropName::Word(lit) => lit.range,
-        };
-        key_ranges.insert(child.clone(), source_range(key_range));
-        let child_value = collect(&property.value, &child, source_range(property.range), ranges, key_ranges)?;
+        key_ranges.insert(child.clone(), source_range(property.name.range()));
+        let child_value = collect(&property.value, &child, source_range(property.range()), ranges, key_ranges)?;
         map.insert(name.to_owned(), child_value);
       }
       Ok(serde_json::Value::Object(map))

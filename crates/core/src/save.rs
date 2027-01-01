@@ -85,6 +85,18 @@ fn write_atomic_with_result<R>(
   write: impl FnOnce(&mut BufWriter<&File>) -> io::Result<()>,
   result: impl FnOnce(&File) -> io::Result<R>,
 ) -> io::Result<R> {
+  let temp = stage_atomic(dir, shared, prepare, write)?;
+  let result = result(temp.as_file())?;
+  temp.persist(target).map_err(|e| e.error)?;
+  Ok(result)
+}
+
+fn stage_atomic(
+  dir: &Path,
+  shared: bool,
+  prepare: impl FnOnce(&File) -> io::Result<()>,
+  write: impl FnOnce(&mut BufWriter<&File>) -> io::Result<()>,
+) -> io::Result<NamedTempFile> {
   let temp = temp_file_in(dir, shared)?;
   prepare(temp.as_file())?;
   {
@@ -93,9 +105,44 @@ fn write_atomic_with_result<R>(
     writer.flush()?;
   }
   temp.as_file().sync_all()?;
-  let result = result(temp.as_file())?;
-  temp.persist(target).map_err(|e| e.error)?;
-  Ok(result)
+  Ok(temp)
+}
+
+type Reconcile<'a> = &'a mut dyn FnMut(&Path) -> Result<Option<String>, Error>;
+
+/// Check the staged bytes against disk under the editor's path lock. A
+/// concurrent edit can require staging a new merged file before committing.
+/// Without a reconciliation callback, only create a file that doesn't exist.
+pub(crate) fn write_config_atomic(
+  path: &Path,
+  mut text: String,
+  mut reconcile: Option<Reconcile<'_>>,
+) -> Result<Fingerprint, Error> {
+  let failed = |source| Error::Settings { path: path.to_path_buf(), source };
+  let target = resolve(path);
+  let dir = target
+    .parent()
+    .filter(|dir| !dir.as_os_str().is_empty())
+    .unwrap_or_else(|| Path::new("."));
+  fs::create_dir_all(dir).map_err(failed)?;
+  loop {
+    let temp = stage_atomic(dir, false, |_| Ok(()), |file| file.write_all(text.as_bytes())).map_err(failed)?;
+    let fingerprint = Fingerprint::of_file(temp.as_file()).map_err(failed)?;
+    let lock = lock_for(&target);
+    let _guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(check) = &mut reconcile {
+      if let Some(merged) = check(&target)? {
+        text = merged;
+        continue;
+      }
+      temp.persist(&target).map_err(|error| failed(error.error))?;
+    } else if let Err(error) = temp.persist_noclobber(&target)
+      && error.error.kind() != io::ErrorKind::AlreadyExists
+    {
+      return Err(failed(error.error));
+    }
+    return Ok(fingerprint);
+  }
 }
 
 /// Write `snapshot.text` to `path` atomically.

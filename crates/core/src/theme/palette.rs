@@ -41,7 +41,7 @@ pub struct UiPalette {
   pub muted: Rgba,
   /// Muted foreground color.
   pub muted_foreground: Rgba,
-  /// General accent color.
+  /// Selected command or menu item background, distinct from a hover.
   pub accent: Rgba,
   /// Input background.
   pub input: Rgba,
@@ -55,6 +55,8 @@ pub struct UiPalette {
   pub list_active: Rgba,
   /// Active list item foreground.
   pub list_active_foreground: Rgba,
+  /// Matched query text on both selected and unselected command rows.
+  pub list_highlight_foreground: Rgba,
   /// Hovered list item background.
   pub list_hover: Rgba,
   /// Inactive list item background.
@@ -248,13 +250,14 @@ impl UiPalette {
         .unwrap_or_else(|| surface.mix(foreground, 0.1)),
       muted: surface,
       muted_foreground,
-      accent: list_hover,
+      accent: list_active,
       input,
       input_border: resolver.pick(&["border", "border.variant"]).unwrap_or(border),
       ring: resolver.pick(&["border.focused", "border.selected"]).unwrap_or(primary),
       caret,
       list_active,
       list_active_foreground: foreground,
+      list_highlight_foreground: primary,
       list_hover,
       list_inactive: resolver
         .pick(&["element.active", "element.background"])
@@ -325,7 +328,124 @@ impl UiPalette {
         .unwrap_or(caret),
       terminal_ansi: ansi_palette(&resolver, dark),
     }
+    .with_contrast()
   }
+
+  /// Resolve contrast once, when caching a theme, not while drawing each row.
+  fn with_contrast(mut self) -> Self {
+    let panel = over(self.sidebar, self.background);
+    let muted = over(self.muted, self.background);
+    let popover = over(self.popover, self.background);
+    let title = over(self.title_bar, self.background);
+    let status = over(self.status_bar, self.background);
+    let hover = over(self.list_hover, panel);
+    let surfaces = [self.background, panel, muted, popover, title, status];
+    let text = |color, backgrounds: &[Rgba]| readable(color, self.foreground, backgrounds, 4.5);
+
+    // Row details share one ink in both states. A fully inverted selection
+    // cannot carry that ink, so use a primary tint for it and for faint fills.
+    let mut selected = over(self.list_active, panel);
+    if contrast(selected, panel) < 1.55 || contrast(selected, hover) < 1.25 || contrast(opposite(panel), selected) < 4.5
+    {
+      selected = panel.mix(self.primary.with_alpha(255), 0.25);
+      selected = readable(selected, self.foreground, &[panel], 1.55);
+      selected = readable(selected, self.foreground, &[hover], 1.25);
+    }
+    self.accent = selected;
+    self.list_active = selected;
+    self.list_active_foreground = text(self.foreground, &[selected, popover, self.background]);
+    self.list_highlight_foreground = text(self.primary, &[panel, selected]);
+    self.muted_foreground = text(
+      self.muted_foreground,
+      &[
+        self.background,
+        panel,
+        muted,
+        popover,
+        title,
+        status,
+        hover,
+        selected,
+        over(self.list_hover, self.background),
+      ],
+    );
+    self.status_bar_foreground = self.muted_foreground;
+    self.link = text(self.link, &[self.background, panel, muted]);
+    self.link_hover = text(self.link_hover, &[self.background, panel, muted]);
+    self.danger = text(self.danger, &[self.background, panel, status, popover]);
+    self.warning = text(self.warning, &[self.background, panel, muted, status]);
+    self.ring = readable(self.ring, self.foreground, &surfaces, 3.);
+    self.secondary_foreground = text(self.secondary_foreground, &[self.background, muted, hover, popover]);
+    let primary = over(self.primary, self.background);
+    self.primary_foreground = text(self.primary_foreground, &[primary]);
+    if contrast(self.primary_foreground, over(self.primary_hover, self.background)) < 4.5 {
+      // The same label is used at rest and while hovering. Move the fill
+      // away from that label rather than losing the hover state.
+      self.primary_hover = primary.mix(opposite(self.primary_foreground), 0.15);
+    }
+    self
+  }
+}
+
+fn over(color: Rgba, background: Rgba) -> Rgba {
+  if color.a == 255 {
+    return color;
+  }
+  background.mix(color.with_alpha(255), f32::from(color.a) / 255.)
+}
+
+/// WCAG relative luminance, in linear sRGB.
+fn luminance(color: Rgba) -> f32 {
+  let linear = |channel: u8| {
+    let x = f32::from(channel) / 255.;
+    if x <= 0.04045 {
+      x / 12.92
+    } else {
+      ((x + 0.055) / 1.055).powf(2.4)
+    }
+  };
+  linear(color.r).mul_add(0.2126, linear(color.g).mul_add(0.7152, linear(color.b) * 0.0722))
+}
+
+fn contrast(ink: Rgba, background: Rgba) -> f32 {
+  let a = luminance(over(ink, background));
+  let b = luminance(background);
+  (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn opposite(color: Rgba) -> Rgba {
+  let level = luminance(color) + 0.05;
+  if level / 0.05 > 1.05 / level {
+    Rgba::rgb(0, 0, 0)
+  } else {
+    Rgba::rgb(255, 255, 255)
+  }
+}
+
+fn readable(color: Rgba, foreground: Rgba, backgrounds: &[Rgba], minimum: f32) -> Rgba {
+  let passes = |ink| backgrounds.iter().all(|&background| contrast(ink, background) >= minimum);
+  if passes(color) {
+    return color;
+  }
+  // A low-contrast theme may have no readable foreground of its own.
+  let target = if passes(foreground) {
+    foreground
+  } else if passes(Rgba::rgb(0, 0, 0)) {
+    Rgba::rgb(0, 0, 0)
+  } else {
+    Rgba::rgb(255, 255, 255)
+  };
+  let (mut low, mut high) = (0_f32, 1_f32);
+  // Eight bisections resolve a single step in an 8-bit channel.
+  for _ in 0..8 {
+    let mid = low.midpoint(high);
+    if passes(color.mix(target, mid)) {
+      high = mid;
+    } else {
+      low = mid;
+    }
+  }
+  color.mix(target, high)
 }
 
 const ANSI_KEYS: [(&str, &str); 16] = [
@@ -428,10 +548,10 @@ mod tests {
     assert_eq!(Some(palette.status_bar), theme.color("status_bar.background"));
     assert_eq!(Some(palette.border), theme.color("border"));
     assert_eq!(Some(palette.list_hover), theme.color("element.hover"));
-    assert_eq!(Some(palette.ring), theme.color("border.focused"));
+    assert!(contrast(palette.ring, palette.status_bar) >= 3.);
     assert_eq!(Some(palette.caret), theme.cursor());
     assert_eq!(Some(palette.selection), theme.selection());
-    assert_eq!(Some(palette.danger), theme.color("error"));
+    assert!(contrast(palette.danger, palette.status_bar) >= 4.5);
   }
 
   #[test]

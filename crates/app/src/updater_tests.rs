@@ -123,10 +123,11 @@ fn installs_signed_bundle_and_preserves_executable_permission() {
   let mut update = server.check("0.4.0").unwrap();
   update.extract_path = app.clone();
   let progress = AtomicU64::new(0);
-  install_package(&mut update, &|percent| {
+  let bytes = download_package(&mut update, &|percent| {
     progress.store(percent.into(), Ordering::Relaxed);
   })
   .unwrap();
+  update.install(bytes).unwrap();
   assert!(!app.join("old-version").exists());
   let output = std::process::Command::new(app.join("Contents/MacOS/deathpush"))
     .output()
@@ -146,6 +147,6 @@ fn rejects_tampered_download_without_replacing_installed_app() {
   std::fs::write(app.join("old-version"), "old").unwrap();
   let mut update = server.check("0.4.0").unwrap();
   update.extract_path = app.clone();
-  assert!(install_package(&mut update, &|_| {}).is_err());
+  assert!(download_package(&mut update, &|_| {}).is_err());
   assert_eq!(std::fs::read_to_string(app.join("old-version")).unwrap(), "old");
 }

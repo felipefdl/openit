@@ -173,11 +173,6 @@ impl ImageFormat {
     }
   }
 
-  /// Whether a save can rewrite the document in this format.
-  pub const fn can_save_in_place(self) -> bool {
-    matches!(self, Self::Png | Self::Jpeg | Self::Gif | Self::Bmp | Self::Tiff | Self::Tga)
-  }
-
   const fn from_raster(format: image::ImageFormat) -> Option<Self> {
     match format {
       image::ImageFormat::Png => Some(Self::Png),
@@ -219,8 +214,19 @@ pub fn load_image(path: &Path) -> Result<LoadedImage, Error> {
   }
   let bytes = read_bounded(path, MAX_IMAGE_BYTES)?;
   let disk = Fingerprint::of(path).map_err(|source| Error::Read { path: path.to_path_buf(), source })?;
-  let (format, width, height) =
-    probe_image(&bytes, kind).map_err(|reason| Error::Decode { path: path.to_path_buf(), reason })?;
+  // TGA has no fixed signature. CUR shares ICO's directory layout but
+  // uses a different type code that image's format sniffer doesn't match.
+  let format = match path.extension().and_then(|ext| ext.to_str()) {
+    Some(ext) if ext.eq_ignore_ascii_case("tga") => Some(ImageFormat::Tga),
+    Some(ext) if ext.eq_ignore_ascii_case("cur") => Some(ImageFormat::Ico),
+    _ => None,
+  };
+  let (format, width, height) = format
+    .map_or_else(
+      || probe_image(&bytes, kind),
+      |format| image_dimensions(&bytes, format).map(|(width, height)| (format, width, height)),
+    )
+    .map_err(|reason| Error::Decode { path: path.to_path_buf(), reason })?;
   Ok(LoadedImage { kind, format, bytes, width, height, disk })
 }
 
@@ -261,11 +267,19 @@ pub fn probe_image(bytes: &[u8], kind: DocumentKind) -> Result<(ImageFormat, u32
   }
   let guessed = image::guess_format(bytes).map_err(|error| error.to_string())?;
   let format = ImageFormat::from_raster(guessed).ok_or_else(|| format!("{guessed:?} is not a supported format"))?;
-  let mut reader = image::ImageReader::with_format(io::Cursor::new(bytes), guessed);
+  let (width, height) = image_dimensions(bytes, format)?;
+  Ok((format, width, height))
+}
+
+/// Probe a known document format, including drafts whose bytes have no signature.
+pub fn image_dimensions(bytes: &[u8], format: ImageFormat) -> Result<(u32, u32), String> {
+  let Some(raster) = format.raster() else {
+    return Ok(svg_size(bytes));
+  };
+  let mut reader = image::ImageReader::with_format(io::Cursor::new(bytes), raster);
   reader.limits(decode_limits());
   let decoder = reader.into_decoder().map_err(|error| error.to_string())?;
-  let (width, height) = decoder.dimensions();
-  Ok((format, width, height))
+  Ok(decoder.dimensions())
 }
 
 /// Allocation limits shared by header probes and full decodes.
@@ -523,6 +537,32 @@ mod tests {
     assert_eq!(loaded.kind, DocumentKind::Image);
     assert_eq!(loaded.bytes, fs::read(&path).unwrap());
     assert_eq!(loaded.disk, Fingerprint::of(&path).unwrap());
+  }
+
+  #[test]
+  fn load_image_opens_tga_and_cursor_pixels_by_extension() {
+    let dir = tempfile::tempdir().unwrap();
+    let pixels = image::RgbaImage::from_pixel(4, 3, image::Rgba([7, 11, 23, 255]));
+    for (name, format) in [("arrow.CUR", ImageFormat::Ico), ("sprite.tga", ImageFormat::Tga)] {
+      let path = dir.path().join(name);
+      let mut encoded = std::io::Cursor::new(Vec::new());
+      pixels.write_to(&mut encoded, format.raster().unwrap()).unwrap();
+      let mut bytes = encoded.into_inner();
+      if format == ImageFormat::Ico {
+        bytes[2] = 2;
+        bytes[10..14].copy_from_slice(&[2, 0, 1, 0]);
+      }
+      fs::write(&path, bytes).unwrap();
+      let loaded = load_image(&path).unwrap();
+      assert_eq!((loaded.width, loaded.height), (4, 3));
+      assert_eq!(
+        crate::raster::decode_still(&loaded.bytes, loaded.format)
+          .unwrap()
+          .image
+          .into_rgba8(),
+        pixels
+      );
+    }
   }
 
   #[test]

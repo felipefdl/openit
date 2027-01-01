@@ -9,8 +9,8 @@ use gpui_kit::component::highlighter::Language;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Position};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-  App, AppContext, Context, Entity, EventEmitter, FontWeight, IntoElement, MouseButton, Render, SharedString,
-  Subscription, Window, div, px,
+  App, AppContext, Context, Entity, EventEmitter, FontWeight, HighlightStyle, IntoElement, MouseButton, Render,
+  SharedString, StyledText, Subscription, Window, div, px,
 };
 
 use openit_core::catalog::{self, CatalogSchema};
@@ -69,8 +69,6 @@ pub struct LanguagePicker {
   state: Entity<CommandState>,
   names: Vec<&'static str>,
   current: String,
-  query: String,
-  needs_initial_selection: bool,
 }
 
 impl EventEmitter<LanguagePickerEvent> for LanguagePicker {}
@@ -84,8 +82,6 @@ impl LanguagePicker {
       state,
       names: languages(),
       current: current.to_owned(),
-      query: String::new(),
-      needs_initial_selection: true,
     }
   }
 
@@ -94,20 +90,8 @@ impl LanguagePicker {
     self.state.update(cx, |state, cx| state.focus(window, cx));
   }
 
-  fn filtered(&self) -> Vec<&'static str> {
-    let needle = self.query.trim().to_lowercase();
-    self
-      .names
-      .iter()
-      .copied()
-      .filter(|name| {
-        needle.is_empty() || language_label(name).to_lowercase().contains(&needle) || name.contains(&needle)
-      })
-      .collect()
-  }
-
   fn confirm(&self, path: IndexPath, cx: &mut Context<Self>) {
-    if let Some(name) = self.filtered().get(path.row).copied() {
+    if let Some(name) = self.names.get(path.row).copied() {
       cx.emit(LanguagePickerEvent::Picked(name));
     }
   }
@@ -115,43 +99,19 @@ impl LanguagePicker {
 
 impl Render for LanguagePicker {
   fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-    let names = self.filtered();
-    if self.needs_initial_selection {
-      self.needs_initial_selection = false;
-      if let Some(row) = names.iter().position(|name| *name == self.current) {
-        select_row_in_view(&self.state, row, names.len(), window);
-      }
-    }
+    let names = &self.names;
+    let current = names.iter().position(|name| *name == self.current).map(IndexPath::new);
     let palette = cx.global::<ActivePalette>().0;
     let this = cx.entity().downgrade();
-    let on_query = this.clone();
     let on_confirm = this.clone();
     let on_cancel = this;
-    let items: Vec<CommandItem> = names
-      .iter()
-      .map(|name| {
-        let mut label = language_label(name);
-        if *name == self.current {
-          label.push_str(" (current)");
-        }
-        CommandItem::new().label(label)
-      })
-      .collect();
-    let command = Command::new(&self.state)
-      .filterable(false)
-      .placeholder("Select a language...")
-      .max_h(px(440.))
-      .bordered(false)
-      .w_full()
-      .bg(hsla(palette.sidebar))
-      .text_size(px(13.))
-      .on_query(move |query, _, cx| {
-        let query = query.to_string();
-        let _ = on_query.update(cx, |this, cx| {
-          this.query = query;
-          cx.notify();
-        });
-      })
+    let items = names.iter().map(|&name| {
+      CommandItem::new()
+        .label(language_label(name))
+        .keywords([name])
+        .checked(name == self.current)
+    });
+    let command = picker_command(&self.state, "Select a language...", &palette)
       .on_confirm(move |index, _, cx| {
         let _ = on_confirm.update(cx, |this, cx| this.confirm(index, cx));
       })
@@ -159,6 +119,7 @@ impl Render for LanguagePicker {
         let _ = on_cancel.update(cx, |_, cx| cx.emit(LanguagePickerEvent::Close));
       })
       .group(CommandGroup::new().items(items));
+    let command = render_picker(command, &self.state, current, window, cx);
     overlay_frame(
       "language-picker-backdrop",
       &palette,
@@ -187,7 +148,6 @@ pub struct SchemaPicker {
   current: Option<String>,
   preferred: Vec<String>,
   query: String,
-  needs_initial_selection: bool,
 }
 
 impl EventEmitter<SchemaPickerEvent> for SchemaPicker {}
@@ -257,58 +217,69 @@ fn rank_catalog<'a>(
   ranked.into_iter().map(|(_, _, schema, hit)| (schema, hit)).collect()
 }
 
-const ROW_HEIGHT: f32 = 26.;
-
-/// A picker row: `label` with the `hit` byte range in bold, and a muted "(current)" tag.
 fn label_item(label: String, hit: Option<Range<usize>>, current: bool) -> CommandItem {
-  CommandItem::new().child(move |_, cx| {
-    let muted = hsla(cx.global::<ActivePalette>().0.muted_foreground);
-    let split = hit
-      .as_ref()
-      .and_then(|hit| Some((label.get(..hit.start)?, label.get(hit.clone())?, label.get(hit.end..)?)));
-    let (before, hit_text, after) = split.unwrap_or((label.as_str(), "", ""));
-    div()
-      .h(px(ROW_HEIGHT))
-      .w_full()
-      .flex()
-      .items_center()
-      .gap_2()
-      .text_size(px(13.))
-      .child(
-        div()
-          .flex()
-          .child(before.to_owned())
-          .child(div().font_weight(FontWeight::BOLD).child(hit_text.to_owned()))
-          .child(after.to_owned()),
-      )
-      .when(current, |row| row.child(div().text_color(muted).child("(current)")))
-      .into_any_element()
-  })
+  let label = SharedString::from(label);
+  CommandItem::new()
+    .label(label.clone())
+    .checked(current)
+    .child(move |_, _| highlighted_label(label.clone(), hit.clone()))
 }
 
-/// Highlight `row` and scroll it into view. gpui-kit scrolls the nearest edge, which would leave
-/// the row on the bottom edge of a long list, so the row a few lines further down is selected
-/// first and the target a frame later.
-pub(crate) fn select_row_in_view(state: &Entity<CommandState>, row: usize, total: usize, window: &Window) {
-  const LOOKAHEAD: usize = 8;
-  let state = state.clone();
-  let ahead = row.saturating_add(LOOKAHEAD).min(total.saturating_sub(1));
-  if ahead <= row {
-    window.on_next_frame(move |window, cx| {
-      state.update(cx, |state, cx| state.set_selected_index(Some(IndexPath::new(row)), window, cx));
-    });
-    return;
+/// Keep the name in one text run so ellipsis can reserve space for trailing marks.
+pub(crate) fn highlighted_label(label: SharedString, hits: impl IntoIterator<Item = Range<usize>>) -> gpui_kit::Div {
+  let bold = HighlightStyle {
+    font_weight: Some(FontWeight::BOLD),
+    ..Default::default()
+  };
+  div()
+    .flex_1()
+    .min_w_0()
+    .truncate()
+    .child(StyledText::new(label).with_highlights(hits.into_iter().map(|hit| (hit, bold))))
+}
+
+pub(crate) fn picker_command(
+  state: &Entity<CommandState>,
+  placeholder: &'static str,
+  palette: &openit_core::theme::UiPalette,
+) -> Command {
+  Command::new(state)
+    .placeholder(placeholder)
+    .highlight_matches(true)
+    .max_h(px(440.))
+    .bordered(false)
+    .w_full()
+    .bg(hsla(palette.sidebar))
+    .text_size(px(13.))
+}
+
+pub(crate) fn picker_note(text: SharedString, cx: &App) -> gpui_kit::Div {
+  let palette = &cx.global::<ActivePalette>().0;
+  div()
+    .px_3()
+    .py_2()
+    .border_t_1()
+    .border_color(hsla(palette.border))
+    .text_size(px(12.))
+    .text_color(hsla(palette.muted_foreground))
+    .child(text)
+}
+
+/// Install the model before choosing a row. Doing both in the first frame
+/// avoids flashing the first item or overriding the user's first keystroke.
+pub(crate) fn render_picker(
+  command: Command,
+  state: &Entity<CommandState>,
+  current: Option<IndexPath>,
+  window: &mut Window,
+  cx: &mut App,
+) -> gpui_kit::AnyElement {
+  let initial = state.read(cx).matched_count() == 0 && state.read(cx).query(cx).is_empty();
+  let view = gpui_kit::RenderOnce::render(command, window, cx).into_any_element();
+  if initial && let Some(index) = current {
+    state.update(cx, |state, cx| state.set_selected_index(Some(index), window, cx));
   }
-  window.on_next_frame(move |window, cx| {
-    state.update(cx, |state, cx| {
-      state.set_selected_index(Some(IndexPath::new(ahead)), window, cx);
-    });
-    window.on_next_frame(move |window, _| {
-      window.on_next_frame(move |window, cx| {
-        state.update(cx, |state, cx| state.set_selected_index(Some(IndexPath::new(row)), window, cx));
-      });
-    });
-  });
+  view
 }
 
 fn looks_like_schema_ref(query: &str) -> bool {
@@ -331,7 +302,6 @@ impl SchemaPicker {
       current,
       preferred,
       query: String::new(),
-      needs_initial_selection: true,
     }
   }
 
@@ -381,17 +351,12 @@ impl SchemaPicker {
 impl Render for SchemaPicker {
   fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
     let rows = self.filtered();
-    if self.needs_initial_selection {
-      self.needs_initial_selection = false;
-      let row = self
-        .current
-        .as_ref()
-        .and_then(|current| rows.iter().position(|row| row.value() == Some(current.as_str())));
-      let row = row.or_else(|| rows.iter().position(|row| matches!(row, SchemaRow::Automatic)));
-      if let Some(row) = row {
-        select_row_in_view(&self.state, row, rows.len(), window);
-      }
-    }
+    let selected = self
+      .current
+      .as_ref()
+      .and_then(|current| rows.iter().position(|row| row.value() == Some(current.as_str())))
+      .or_else(|| rows.iter().position(|row| matches!(row, SchemaRow::Automatic)))
+      .map(IndexPath::new);
     let palette = cx.global::<ActivePalette>().0;
     let this = cx.entity().downgrade();
     let on_query = this.clone();
@@ -416,14 +381,8 @@ impl Render for SchemaPicker {
         label_item(label, hit, is_current)
       })
       .collect();
-    let command = Command::new(&self.state)
+    let command = picker_command(&self.state, "Select a schema...", &palette)
       .filterable(false)
-      .placeholder("Select a schema...")
-      .max_h(px(440.))
-      .bordered(false)
-      .w_full()
-      .bg(hsla(palette.sidebar))
-      .text_size(px(13.))
       .on_query(move |query, _, cx| {
         let query = query.to_string();
         let _ = on_query.update(cx, |this, cx| {
@@ -438,6 +397,7 @@ impl Render for SchemaPicker {
         let _ = on_cancel.update(cx, |_, cx| cx.emit(SchemaPickerEvent::Close));
       })
       .group(CommandGroup::new().items(items));
+    let command = render_picker(command, &self.state, selected, window, cx);
     overlay_frame(
       "schema-picker-backdrop",
       &palette,
@@ -585,6 +545,23 @@ impl Render for GoToLine {
   }
 }
 
+// OpenIt doesn't mount GPUI Kit's Root. Walk its tab order until we reach
+// another control in this modal (or wrap to the only one).
+fn move_in_dialog(advance: fn(&mut Window, &mut App), window: &mut Window, cx: &mut App) {
+  let origin = window.focused(cx);
+  advance(window, cx);
+  let first = window.focused(cx);
+  while !window.context_stack().iter().any(|context| context.contains("Dialog")) {
+    advance(window, cx);
+    if window.focused(cx) == first {
+      if let Some(origin) = origin {
+        window.focus(&origin, cx);
+      }
+      break;
+    }
+  }
+}
+
 /// Backdrop plus the 500-wide framed panel used by the status bar pickers.
 pub(crate) fn overlay_frame(
   id: &'static str,
@@ -594,6 +571,10 @@ pub(crate) fn overlay_frame(
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
   div()
     .id(id)
+    .key_context("Dialog")
+    .tab_group()
+    .on_action(|_: &crate::actions::FocusNext, window, cx| move_in_dialog(Window::focus_next, window, cx))
+    .on_action(|_: &crate::actions::FocusPrevious, window, cx| move_in_dialog(Window::focus_prev, window, cx))
     .absolute()
     .inset_0()
     .flex()
@@ -602,7 +583,6 @@ pub(crate) fn overlay_frame(
     .on_mouse_down(MouseButton::Left, on_backdrop)
     .child(panel(
       div()
-        .key_context("Dialog")
         .occlude()
         .mt(px(60.))
         .w(px(500.))

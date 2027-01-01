@@ -39,9 +39,8 @@ allow = [
   "MIT-0",
   "0BSD",
   "BSL-1.0",
-  "CDLA-Permissive-2.0",
-  # cbindgen (build script of gpui-pre's wgpu stack), dwrote (Windows text on
-  # gpui-pre-windows), option-ext (dirs-sys, via gpui-kit), nucleo-matcher.
+  # cbindgen (build script of GPUI's wgpu stack), dwrote (Windows text on
+  # gpui_platform_windows), option-ext (dirs-sys, via gpui-kit), nucleo-matcher.
   "MPL-2.0",
 ]
 unused-allowed-license = "deny"

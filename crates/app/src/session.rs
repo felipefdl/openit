@@ -27,10 +27,42 @@ impl Global for PendingCleanups {}
 pub(crate) enum PromptKind {
   Close,
   Overwrite,
+  SaveAs,
+}
+
+pub(crate) enum SaveTarget {
+  Current,
+  Overwrite(Option<Fingerprint>),
+  SaveAs(PathBuf),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Conflict {
+  Changed,
+  ChangedWhileClosed,
+  Deleted,
+}
+
+impl Conflict {
+  const fn on_disk(disk: Option<Fingerprint>) -> Self {
+    if disk.is_some() {
+      Self::Changed
+    } else {
+      Self::Deleted
+    }
+  }
+
+  pub(crate) const fn message(self) -> &'static str {
+    match self {
+      Self::Changed => "File changed on disk",
+      Self::ChangedWhileClosed => "File changed while closed",
+      Self::Deleted => "File was deleted",
+    }
+  }
 }
 enum SaveOutcome {
   Saved(Saved),
-  Conflict,
+  Conflict(Option<Fingerprint>),
   Failed(String),
 }
 type Operation = Pin<Box<dyn Future<Output = ()> + 'static>>;
@@ -81,7 +113,6 @@ pub struct DocumentSession {
   watch_task: Option<Task<()>>,
   pub(crate) disk: Option<Fingerprint>,
   pub(crate) observed_disk: Option<Fingerprint>,
-  pub(crate) source_missing: bool,
   pub(crate) suppress_next_change: bool,
   /// The text the buffer had when it last matched the file: loaded, reloaded or
   /// saved. `None` for a restored draft, whose baseline was not loaded. Lets an
@@ -89,7 +120,7 @@ pub struct DocumentSession {
   pub(crate) saved_text: Option<Rope>,
   /// Reopened from a recovered draft rather than opened from its file.
   pub(crate) restored: bool,
-  pub(crate) external_change: bool,
+  pub(crate) conflict: Option<Conflict>,
 }
 impl DocumentSession {
   pub(crate) fn new(
@@ -134,11 +165,10 @@ impl DocumentSession {
       watch_task: None,
       disk,
       observed_disk: disk,
-      source_missing: false,
       suppress_next_change: false,
       saved_text: None,
       restored: false,
-      external_change: false,
+      conflict: None,
     }
   }
   pub(crate) fn restore_state(&mut self) {
@@ -147,8 +177,11 @@ impl DocumentSession {
     let current_disk = Fingerprint::of(&self.path).ok();
     let has_path = self.has_path();
     self.observed_disk = current_disk;
-    self.source_missing = has_path && current_disk.is_none();
-    self.external_change = self.disk != current_disk || (has_path && current_disk.is_none());
+    self.conflict = match current_disk {
+      None if has_path => Some(Conflict::Deleted),
+      Some(_) if self.disk != current_disk => Some(Conflict::ChangedWhileClosed),
+      _ => None,
+    };
     self.revision = Revision::INITIAL.next();
     self.checkpoint_revision = Some(self.revision);
   }
@@ -179,15 +212,8 @@ impl DocumentSession {
       .then(|| self.path.parent().map(std::path::Path::to_path_buf))
       .flatten()
   }
-  pub(crate) const fn source_status(&self) -> Option<&'static str> {
-    if !self.external_change {
-      return None;
-    }
-    Some(if self.source_missing {
-      "Source file missing"
-    } else {
-      "Source changed while closed"
-    })
+  pub(crate) fn source_status(&self) -> Option<&'static str> {
+    self.conflict.map(Conflict::message)
   }
   pub(crate) fn last_error(&self) -> Option<&str> {
     self.last_error.as_deref()
@@ -230,8 +256,8 @@ impl DocumentSession {
       .session
       .checkpoint_now(cx, view.snapshot(cx), cursor, view.schema_pick.clone(), force)
   }
-  pub(crate) fn write_view(view: &mut DocumentView, force_overwrite: bool, cx: &mut Context<DocumentView>) {
-    view.session.write_now(force_overwrite, view.snapshot(cx), cx);
+  pub(crate) fn write_view(view: &mut DocumentView, target: SaveTarget, cx: &mut Context<DocumentView>) {
+    view.session.write_now(target, view.snapshot(cx), cx);
   }
   pub(crate) fn schedule_autosave(&mut self, cx: &Context<DocumentView>) {
     if self.closing {
@@ -250,11 +276,11 @@ impl DocumentSession {
           || session.prompt.is_some()
           || !session.is_dirty()
           || session.saving
-          || session.external_change
+          || session.conflict.is_some()
         {
           return;
         }
-        Self::write_view(view, false, cx);
+        Self::write_view(view, SaveTarget::Current, cx);
       });
     }));
   }
@@ -433,13 +459,10 @@ impl DocumentSession {
       let _ = receiver.recv().await;
     })
   }
-  pub(crate) fn write_now(
-    &mut self,
-    force_overwrite: bool,
-    snapshot: Option<Snapshot>,
-    cx: &mut Context<DocumentView>,
-  ) {
-    if self.closing {
+  fn write_now(&mut self, target: SaveTarget, snapshot: Option<Snapshot>, cx: &mut Context<DocumentView>) {
+    // Quit freezes ordinary writes, but must still drain a Save the user
+    // requested while another snapshot was being written.
+    if self.closing && !self.close_after_save {
       return;
     }
     if self.saving {
@@ -452,41 +475,69 @@ impl DocumentSession {
     self.saving = true;
     let written = snapshot.text.clone();
     self.save_failed = false;
-    let path = self.path.clone();
-    let expected_disk = self.disk;
+    let (path, expected_disk) = match target {
+      SaveTarget::Current => (self.path.clone(), Some(self.disk)),
+      SaveTarget::Overwrite(observed) => (self.path.clone(), Some(observed)),
+      // The native panel confirms replacement of an existing destination.
+      SaveTarget::SaveAs(path) => (path, None),
+    };
+    let handle = self.window_handle;
     let entity = cx.entity().downgrade();
     let mut app = cx.to_async();
     let operation: Operation = Box::pin(async move {
-      let result = app
+      let (path, result) = app
         .background_spawn(async move {
-          let current_disk = Fingerprint::of(&path).ok();
-          if !force_overwrite && current_disk != expected_disk {
-            return SaveOutcome::Conflict;
+          if let Some(expected) = expected_disk {
+            let current = Fingerprint::of(&path).ok();
+            if current != expected {
+              return (path, SaveOutcome::Conflict(current));
+            }
           }
-          save_text(&path, &snapshot).map_or_else(|error| SaveOutcome::Failed(error.to_string()), SaveOutcome::Saved)
+          let result =
+            save_text(&path, &snapshot).map_or_else(|error| SaveOutcome::Failed(error.to_string()), SaveOutcome::Saved);
+          (path, result)
         })
         .await;
-      let _ = entity.update(&mut app, |view, cx| {
-        view.session.saving = false;
-        match result {
-          SaveOutcome::Saved(saved) => {
-            view.session.saved_text = Some(written);
-            Self::complete_save_result(view, saved, cx);
-          },
-          SaveOutcome::Conflict => {
-            view.session.external_change = true;
-            view.session.source_missing = !view.session.path.exists();
-            view.session.last_error = Some(format!("Source changed on disk; save canceled: {}", view.title()));
-            Self::abandon_close(view, &*cx);
-          },
-          SaveOutcome::Failed(error) => {
-            Self::abandon_close(view, &*cx);
-            view.session.save_failed = true;
-            tracing::error!(%error, "save failed");
-            view.session.last_error = Some(error);
-          },
-        }
-        cx.notify();
+      let _ = app.update_window(handle, |_, window, cx| {
+        let _ = entity.update(cx, |view, cx| {
+          view.session.saving = false;
+          match result {
+            SaveOutcome::Saved(saved) => {
+              let moved = path != view.session.path;
+              if moved {
+                view.session.path = path;
+                view.session.kind = openit_core::kind::detect(&view.session.path);
+                view.session.start_watch(window, cx);
+                view.adopt_saved_path(window, cx);
+              }
+              view.session.saved_text = Some(written);
+              Self::complete_save_result(view, saved, cx);
+              if moved && view.is_dirty() {
+                view.session.checkpoint_revision = None;
+                Self::checkpoint_view(view, cx, true);
+                view.session.schedule_autosave(cx);
+              }
+            },
+            SaveOutcome::Conflict(current) => {
+              view.session.observed_disk = current;
+              view.session.conflict = Some(Conflict::on_disk(current));
+              Self::abandon_close(view, cx);
+              view.session.save_failed = true;
+              view.session.last_error = Some(format!(
+                "Couldn't save {}. Save again to choose which version to keep.",
+                view.title()
+              ));
+            },
+            SaveOutcome::Failed(error) => {
+              Self::abandon_close(view, cx);
+              view.session.save_failed = true;
+              tracing::error!(%error, "save failed");
+              view.session.last_error = Some(error);
+            },
+          }
+          cx.notify();
+          window.refresh();
+        });
       });
     });
     self.enqueue_op(cx, operation);
@@ -495,9 +546,9 @@ impl DocumentSession {
   pub(crate) fn apply_save_result(&mut self, saved: Saved, _: &Context<DocumentView>) {
     self.saved_revision = saved.revision;
     self.disk = Some(saved.fingerprint);
-    self.observed_disk = Some(saved.fingerprint);
-    self.source_missing = false;
-    self.external_change = Fingerprint::of(&self.path).ok() != Some(saved.fingerprint);
+    self.observed_disk = Fingerprint::of(&self.path).ok();
+    self.conflict = (self.observed_disk != self.disk).then(|| Conflict::on_disk(self.observed_disk));
+    self.restored = false;
     self.save_failed = false;
     if !self.is_dirty() {
       self.autosave_task = None;
@@ -507,8 +558,13 @@ impl DocumentSession {
   pub(crate) fn complete_save_result(view: &mut DocumentView, saved: Saved, cx: &mut Context<DocumentView>) {
     view.session.apply_save_result(saved, cx);
     view.refresh_changes(cx);
+    let pending = std::mem::take(&mut view.session.pending_save);
+    if pending && view.is_dirty() && !view.external_change() {
+      Self::write_view(view, SaveTarget::Current, cx);
+      return;
+    }
     if view.session.close_after_save {
-      if !view.is_dirty() && !view.session.external_change {
+      if !view.is_dirty() && !view.external_change() {
         view.session.close_after_save = false;
         view.session.close_decided = true;
         view.session.begin_closing();
@@ -516,15 +572,15 @@ impl DocumentSession {
         return;
       }
       Self::abandon_close(view, cx);
+      view.session.save_failed = true;
+      view.session.last_error = Some(if view.external_change() {
+        "The file changed on disk while saving. Save again to choose which version to keep.".to_owned()
+      } else {
+        "The document changed while saving. Save again before closing.".to_owned()
+      });
     }
     if !view.is_dirty() {
       view.session.enqueue_draft_removal(cx, false);
-    }
-    if view.session.pending_save {
-      view.session.pending_save = false;
-      if !view.session.closing && view.is_dirty() {
-        Self::write_view(view, false, cx);
-      }
     }
   }
   pub(crate) fn enqueue_draft_removal(&mut self, cx: &Context<DocumentView>, for_close: bool) {
@@ -552,6 +608,12 @@ impl DocumentSession {
     self.enqueue_op(cx, operation);
   }
   pub(crate) fn start_watch(&mut self, window: &Window, cx: &Context<DocumentView>) {
+    self.watch = None;
+    self.watch_task = None;
+    self.reload_task = None;
+    if !self.has_path() {
+      return;
+    }
     let (tx, rx) = async_channel::bounded::<()>(1);
     #[cfg(test)]
     {
@@ -595,21 +657,31 @@ impl DocumentSession {
       return;
     }
     self.observed_disk = now;
-    self.source_missing = !self.path.as_os_str().is_empty() && now.is_none();
     if self.is_dirty() {
-      self.external_change = true;
+      self.conflict = Some(Conflict::on_disk(now));
       cx.notify();
       return;
     }
+    self.reload(window, cx);
+  }
+  /// Read only after a clean watch event or an explicit choice to discard edits.
+  pub(crate) fn reload(&mut self, window: &Window, cx: &Context<DocumentView>) {
     let captured = ReloadParams {
       revision: self.revision,
       disk: self.disk,
       observed_disk: self.observed_disk,
     };
     let path = self.path.clone();
+    // A selection can move during the read, so relocate it only when the result lands.
+    let baseline = self.saved_text.as_ref().filter(|_| !self.is_dirty()).cloned();
     self.reload_task = Some(cx.spawn_in(window, async move |this, cx| {
       let result = cx
-        .background_spawn(async move { load_text(&path) })
+        .background_spawn(async move {
+          load_text(&path).map(|loaded| {
+            let edit = baseline.as_ref().map_or_default(|old| SourceEdit::between(old, &loaded.text));
+            (loaded, edit)
+          })
+        })
         .await
         .map_err(|error| error.to_string());
       let _ = this.update_in(cx, |view, window, cx| {
@@ -620,7 +692,7 @@ impl DocumentSession {
   pub(crate) fn apply_reload_result(
     view: &mut DocumentView,
     captured: ReloadParams,
-    result: Result<Loaded, String>,
+    result: Result<(Loaded, SourceEdit), String>,
     window: &mut Window,
     cx: &mut Context<DocumentView>,
   ) {
@@ -630,17 +702,16 @@ impl DocumentSession {
         return;
       }
       let current = session.revision == captured.revision
-        && !session.is_dirty()
         && session.disk == captured.disk
         && session.observed_disk == captured.observed_disk;
       if !current {
-        session.external_change = true;
+        session.conflict = Some(Conflict::on_disk(session.observed_disk));
       }
       match result {
-        Ok(loaded) if current => {
+        Ok((loaded, edit)) if current => {
           session.disk = Some(loaded.disk);
           session.observed_disk = Some(loaded.disk);
-          Some(loaded)
+          Some((loaded, edit))
         },
         Ok(_) => {
           cx.notify();
@@ -648,48 +719,39 @@ impl DocumentSession {
         },
         Err(error) => {
           tracing::warn!(%error, "reload after disk change failed");
-          session.source_missing = !session.path.as_os_str().is_empty() && !session.path.exists();
-          session.external_change = true;
+          session.conflict = Some(Conflict::on_disk(Fingerprint::of(&session.path).ok()));
           session.last_error = Some(error);
           cx.notify();
           None
         },
       }
     };
-    if let Some(loaded) = loaded {
-      Self::replace_buffer(view, &loaded.text, window, cx);
+    if let Some((loaded, edit)) = loaded {
+      if view.is_dirty() {
+        view.session.drop_pending_recovery(cx);
+      }
+      view.session.last_error = None;
+      view.session.save_failed = false;
+      view.session.restored = false;
+      view.replace_at_position(&loaded.text, edit, window, cx);
+      view.session.mark_replaced();
+      view.start_schema_validation(window, cx);
+      cx.notify();
+      window.refresh();
     }
-  }
-  pub(crate) fn replace_buffer(
-    view: &mut DocumentView,
-    text: &str,
-    window: &mut Window,
-    cx: &mut Context<DocumentView>,
-  ) {
-    view.session.suppress_next_change = view.editor.is_some();
-    let rope = Rope::from(text);
-    view.session.saved_text = Some(rope.clone());
-    match &view.editor {
-      Some(editor) => editor.update(cx, |state, cx| state.replace_all(text, window, cx)),
-      None => view.initial_text = Some(rope),
-    }
-    view.session.mark_replaced();
-    view.invalidate_preview();
-    view.start_schema_validation(window, cx);
-    cx.notify();
   }
   pub(crate) const fn mark_replaced(&mut self) {
     self.revision = self.revision.next();
     self.saved_revision = self.revision;
     self.checkpoint_revision = None;
-    self.source_missing = false;
-    self.external_change = false;
+    self.conflict = None;
   }
   pub(crate) fn abandon_close(view: &mut DocumentView, cx: &Context<DocumentView>) {
     let session = &mut view.session;
     session.prompt = None;
     session.close_prompt_pending = false;
     session.close_decided = false;
+    session.pending_save = false;
     session.close_after_save = false;
     session.save_failed = false;
     session.schedule_autosave(cx);
@@ -699,9 +761,13 @@ impl DocumentSession {
     view.session.begin_closing();
     view.session.detach_close(view.session.window_handle, cx);
   }
-  pub(crate) fn save_then_close(view: &mut DocumentView, window: &mut Window, cx: &mut Context<DocumentView>) {
+  pub(crate) fn save_then_close(
+    view: &mut DocumentView,
+    window: &mut Window,
+    cx: &mut Context<DocumentView>,
+  ) -> Task<bool> {
     view.session.close_after_save = true;
-    view.save(&crate::actions::Save, window, cx);
+    view.begin_save(window, cx)
   }
   pub(crate) fn detach_close(&mut self, window_handle: AnyWindowHandle, cx: &mut Context<DocumentView>) {
     self.draft_removal_failed = false;
@@ -738,5 +804,44 @@ impl DocumentSession {
     self.close_after_save = false;
     self.save_failed = false;
     self.schedule_autosave(cx);
+  }
+}
+
+/// Preserve offsets before a replacement, shift the unchanged suffix with
+/// its text, and clamp positions inside rewritten text. Appending leaves an
+/// end-of-file caret where it was.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct SourceEdit {
+  old_end: usize,
+  new_end: usize,
+}
+
+impl SourceEdit {
+  pub(crate) fn between(old: &Rope, new: &str) -> Self {
+    let prefix = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
+    if prefix == old.len() {
+      return Self::default();
+    }
+    let suffix = old
+      .bytes_at(old.len())
+      .reversed()
+      .zip(new.bytes().rev())
+      .take(old.len().min(new.len()) - prefix)
+      .take_while(|(a, b)| a == b)
+      .count();
+    Self {
+      old_end: old.len() - suffix,
+      new_end: new.len() - suffix,
+    }
+  }
+
+  pub(crate) const fn relocate(self, offset: usize) -> usize {
+    if offset >= self.old_end {
+      self.new_end + (offset - self.old_end)
+    } else if offset < self.new_end {
+      offset
+    } else {
+      self.new_end
+    }
   }
 }

@@ -1,25 +1,28 @@
 //! The empty window: a waiting surface that an open request fills in place.
 
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::Paste;
-use gpui_kit::component::{ActiveTheme as _, TitleBar};
 use gpui_kit::prelude::{InteractiveElement as _, Styled as _};
 use gpui_kit::{
   AppContext as _, Context, DragMoveEvent, Entity, ExternalPaths, FocusHandle, FontWeight, IntoElement,
   ParentElement as _, Render, Subscription, Window, div, px, svg,
 };
 
-use crate::actions::{CloseWindow, CodeFont, ColorTheme, NewFromClipboard, OpenFile, UiFont};
+use crate::actions::{CloseWindow, CodeFont, ColorTheme, GoToFile, NewFromClipboard, OpenFile, UiFont};
 use crate::drop::{apply_external_paths, external_paths_ring};
 use crate::font_picker::{FontPicker, FontPickerEvent, FontSlot};
+use crate::nearby_picker::{NearbyPicker, NearbyPickerEvent};
 use crate::theme::{ActivePalette, observe_appearance};
 use crate::theme_picker::{ThemePicker, ThemePickerEvent};
+use crate::title_bar::title_bar;
 use crate::updater::dialog::{UpdateEvent, UpdateView};
 
 /// Fourth root view: no document, no draft, no status bar.
 pub struct EmptyView {
   focus: FocusHandle,
   drop_hover: bool,
+  nearby: Option<(Entity<NearbyPicker>, Subscription)>,
   theme_picker: Option<Entity<ThemePicker>>,
   theme_picker_subscription: Option<Subscription>,
   font_picker: Option<Entity<FontPicker>>,
@@ -38,6 +41,7 @@ impl EmptyView {
     Self {
       focus,
       drop_hover: false,
+      nearby: None,
       theme_picker: None,
       theme_picker_subscription: None,
       font_picker: None,
@@ -48,7 +52,26 @@ impl EmptyView {
     }
   }
 
+  fn go_to_file(&mut self, _: &GoToFile, window: &mut Window, cx: &mut Context<Self>) {
+    if let Some((picker, _)) = &self.nearby {
+      picker.update(cx, |picker, cx| picker.focus(window, cx));
+      return;
+    }
+    self.dismiss_updates();
+    self.dismiss_theme_picker(window, cx);
+    self.dismiss_font_picker(window, cx);
+    let picker = cx.new(|cx| NearbyPicker::new(None, window, cx));
+    let subscription = cx.subscribe_in(&picker, window, |this, _, _: &NearbyPickerEvent, window, cx| {
+      this.nearby = None;
+      window.focus(&this.focus, cx);
+      cx.notify();
+    });
+    self.nearby = Some((picker, subscription));
+    cx.notify();
+  }
+
   fn open_theme_picker(&mut self, _: &ColorTheme, window: &mut Window, cx: &mut Context<Self>) {
+    self.nearby = None;
     self.dismiss_updates();
     self.dismiss_font_picker(window, cx);
     if let Some(picker) = &self.theme_picker {
@@ -81,7 +104,8 @@ impl EmptyView {
 
   fn open_font_picker(&mut self, slot: FontSlot, window: &mut Window, cx: &mut Context<Self>) {
     self.dismiss_updates();
-    self.close_theme_picker(window, cx);
+    self.nearby = None;
+    self.dismiss_theme_picker(window, cx);
     if let Some(picker) = &self.font_picker {
       if picker.read(cx).slot() == slot {
         picker.update(cx, |picker, cx| picker.focus(window, cx));
@@ -126,6 +150,7 @@ impl EmptyView {
 
   /// Open the updates modal, or refocus it when already open.
   pub(crate) fn open_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    self.nearby = None;
     if let Some(view) = &self.update_view {
       view.update(cx, |view, cx| view.focus(window, cx));
       return;
@@ -187,11 +212,12 @@ impl Render for EmptyView {
     } else {
       theme.muted_foreground
     };
-    div()
+    crate::window::window_frame()
       .key_context("EmptyView")
       .track_focus(&self.focus)
       .on_action(cx.listener(Self::close))
       .on_action(cx.listener(Self::paste))
+      .on_action(cx.listener(Self::go_to_file))
       .on_action(cx.listener(Self::open_theme_picker))
       .on_action(cx.listener(Self::open_ui_font_picker))
       .on_action(cx.listener(Self::open_code_font_picker))
@@ -206,7 +232,7 @@ impl Render for EmptyView {
       .font_family(theme.font_family.clone())
       .text_color(theme.foreground)
       .child(
-        TitleBar::new().border_0().bg(theme.background).child(
+        title_bar(cx).child(
           div()
             .flex()
             .items_center()
@@ -217,6 +243,7 @@ impl Render for EmptyView {
             .child("OpenIt"),
         ),
       )
+      .children(crate::settings::warning(cx))
       .child(
         div()
           .flex_1()
@@ -242,9 +269,10 @@ impl Render for EmptyView {
             div()
               .text_size(px(12.))
               .text_color(hint)
-              .child("or drag and drop a file, or paste"),
+              .child("Drop a file here, or paste text, an image or a file."),
           ),
       )
+      .children(self.nearby.as_ref().map(|(picker, _)| picker.clone()))
       .children(self.theme_picker.clone().map(IntoElement::into_any_element))
       .children(self.font_picker.clone().map(IntoElement::into_any_element))
       .children(self.update_view.clone().map(IntoElement::into_any_element))
@@ -275,6 +303,31 @@ mod tests {
       cx.set_global(crate::theme::ThemeDirs::default());
       crate::theme::init(cx);
     });
+  }
+
+  #[gpui_kit::test]
+  fn tab_reaches_the_file_picker_button(cx: &mut TestAppContext) {
+    init_app(cx);
+    cx.update(crate::bind_keys);
+    let dispatched = Rc::new(Cell::new(false));
+    cx.update({
+      let dispatched = Rc::clone(&dispatched);
+      move |cx| {
+        cx.on_action(move |_: &OpenFile, _| dispatched.set(true));
+      }
+    });
+    let (_view, cx) = cx.add_window_view(EmptyView::new);
+    cx.simulate_keystrokes("tab");
+    cx.update(gpui_kit::test::TestWindowExt::render_frame);
+    let keystroke = gpui_kit::Keystroke::parse("enter").unwrap();
+    cx.simulate_event(gpui_kit::KeyDownEvent {
+      keystroke: keystroke.clone(),
+      is_held: false,
+      prefer_character_input: false,
+    });
+    cx.simulate_event(gpui_kit::KeyUpEvent { keystroke });
+    cx.run_until_parked();
+    assert!(dispatched.get());
   }
 
   #[gpui_kit::test]
@@ -335,6 +388,76 @@ mod tests {
       assert_eq!(view.title(), "Untitled");
       assert!(view.is_dirty());
     });
+  }
+
+  #[gpui_kit::test]
+  fn an_empty_clipboard_briefly_explains_why_nothing_opened(cx: &mut TestAppContext) {
+    init_app(cx);
+    cx.update(|cx| {
+      cx.on_action(|_: &NewFromClipboard, cx| cx.defer(crate::handle_new_from_clipboard));
+    });
+    cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+    let (_, cx) = cx.add_window_view(EmptyView::new);
+    cx.dispatch_action(NewFromClipboard);
+    cx.update(gpui_kit::test::TestWindowExt::render_frame);
+    let notice = cx.debug_bounds("clipboard-notice").unwrap();
+    assert!(notice.size.width > gpui_kit::px(0.) && notice.left() < gpui_kit::px(480.));
+    cx.executor().advance_clock(std::time::Duration::from_secs(4));
+    cx.run_until_parked();
+    cx.update(gpui_kit::test::TestWindowExt::render_frame);
+    assert!(cx.debug_bounds("clipboard-notice").is_none());
+    assert_eq!(cx.windows().len(), 1);
+  }
+
+  #[gpui_kit::test]
+  fn a_corrupt_clipboard_image_explains_the_failure(cx: &TestAppContext) {
+    init_app(cx);
+    let image = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, vec![0, 1, 2]);
+    cx.write_to_clipboard(ClipboardItem::new_image(&image));
+    cx.update(crate::handle_new_from_clipboard);
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1);
+    assert!(cx.pending_prompt().unwrap().0.contains("clipboard image"));
+  }
+
+  #[gpui_kit::test]
+  fn go_to_file_opens_from_an_empty_window_and_escape_returns_focus(cx: &mut TestAppContext) {
+    init_app(cx);
+    cx.update(crate::bind_keys);
+    let (view, cx) = cx.add_window_view(EmptyView::new);
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+      "cmd-p"
+    } else {
+      "ctrl-p"
+    });
+    assert!(view.read_with(cx, |view, _| view.nearby.is_some()));
+    let field = cx.update(|window, cx| window.focused(cx).unwrap());
+    cx.simulate_keystrokes("tab");
+    assert!(cx.update(|window, _| field.is_focused(window)));
+    cx.simulate_keystrokes("shift-tab");
+    assert!(cx.update(|window, _| field.is_focused(window)));
+    cx.simulate_keystrokes("escape");
+    assert!(cx.update(|window, cx| {
+      let view = view.read(cx);
+      view.nearby.is_none() && view.focus.is_focused(window)
+    }));
+  }
+
+  #[gpui_kit::test]
+  fn switching_to_fonts_undoes_the_theme_preview(cx: &mut TestAppContext) {
+    init_app(cx);
+    let (_, cx) = cx.add_window_view(EmptyView::new);
+    let background = |cx: &gpui_kit::VisualTestContext| {
+      cx.read_global::<crate::theme::ActivePalette, _>(|palette, _| palette.0.background)
+    };
+    let original = background(cx);
+    cx.dispatch_action(crate::actions::ColorTheme);
+    cx.simulate_keystrokes("down");
+    cx.executor().advance_clock(std::time::Duration::from_millis(100));
+    cx.run_until_parked();
+    assert_ne!(background(cx), original);
+    cx.dispatch_action(crate::actions::UiFont);
+    assert_eq!(background(cx), original);
   }
 
   #[gpui_kit::test]

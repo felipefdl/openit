@@ -5,36 +5,39 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::drop::{apply_external_paths, external_paths_ring};
-use gpui_kit::component::{ActiveTheme, Icon, TitleBar};
-use gpui_kit::prelude::{FluentBuilder, InteractiveElement};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme, Icon, Sizable as _, TITLE_BAR_HEIGHT};
+use gpui_kit::prelude::{FluentBuilder, InteractiveElement, StatefulInteractiveElement as _};
 use gpui_kit::{
-  App, AppContext, BorrowAppContext, Bounds, ContentMask, Context, Corners, DevicePixels, ExternalPaths, IntoElement,
+  App, AppContext, BorrowAppContext, Bounds, ContentMask, Context, Corners, CursorStyle, ExternalPaths, IntoElement,
   MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PinchEvent, Pixels, Point, Render,
   ScrollDelta, ScrollEvent, Size, Styled, Task, Window, canvas, div, px, size,
 };
-use openit_core::document::{ImageFormat, LoadedImage, Revision, load_image, probe_image};
-use openit_core::kind::DocumentKind;
+use openit_core::document::{ImageFormat, LoadedImage, Revision, image_dimensions, load_image};
 use openit_core::raster::{
-  Decoded, ExportOptions, Transform, decode_still, encode_in_place, export, output_size, transformed,
+  Background, Decoded, ExportOptions, OutputFormat, SizeRule, Transform, decode_still, encode_in_place, export,
+  output_size, transformed,
 };
 use openit_core::recovery::{Draft, ImageDraft};
 use openit_core::save::save_bytes;
 use openit_core::session::SessionId;
 use openit_core::watch::{FileWatch, Fingerprint};
 
-use gpui_kit::component::input::{Redo, Undo};
+use gpui_kit::component::input::{Copy, Redo, Undo};
 
 use crate::actions::{
   ActualSize, CloseWindow, CodeFont, ColorTheme, CycleBackground, Export, FlipHorizontal, FlipVertical, GoToFile,
-  RotateLeft, RotateRight, Save, SetImageBackground, UiFont, ZoomIn, ZoomOut, ZoomToFit,
+  ImageDown, ImageLeft, ImageRight, ImageUp, RevealFile, RotateLeft, RotateRight, Save, SetImageBackground,
+  ToggleAnimation, UiFont, ZoomIn, ZoomOut, ZoomToFit,
 };
-use crate::export_dialog::{ExportDialog, ExportEvent};
+use crate::export_dialog::{ExportDialog, ExportEvent, format_for_path};
 use crate::font_picker::{FontPicker, FontPickerEvent, FontSlot};
 use crate::image_decode::DocumentImage;
 use crate::nearby_picker::{NearbyPicker, NearbyPickerEvent};
 use crate::session::{CHECKPOINT_DELAY, PendingCleanups, Recovery};
+use crate::settings::AppSettings;
 use crate::theme_picker::{ThemePicker, ThemePickerEvent};
-use crate::title_bar::{file_name, toolbar_button};
+use crate::title_bar::{file_name, title_bar, toolbar_button};
 use crate::updater::dialog::{UpdateEvent, UpdateView};
 use crate::{image_decode, svg};
 
@@ -47,7 +50,7 @@ fn encode_export(
   options: &ExportOptions,
 ) -> Result<Vec<u8>, String> {
   let decoded = if format == ImageFormat::Svg {
-    let (width, height) = svg_export_size(bytes, base_dir, options)?;
+    let (width, height) = svg_export_size(bytes, base_dir, transform, options)?;
     let (width, height, rgba) = svg::rasterize_to(bytes, (width, height), base_dir)?;
     let buffer =
       image::RgbaImage::from_raw(width, height, rgba).ok_or_else(|| "the rasterized image is malformed".to_owned())?;
@@ -68,9 +71,50 @@ fn encode_export(
 }
 
 /// The pixel size an SVG export rasterizes at.
-fn svg_export_size(bytes: &[u8], base_dir: Option<&Path>, options: &ExportOptions) -> Result<(u32, u32), String> {
-  let intrinsic = svg::intrinsic_size(bytes, base_dir)?;
-  Ok(output_size(intrinsic, options))
+fn svg_export_size(
+  bytes: &[u8],
+  base_dir: Option<&Path>,
+  transform: Transform,
+  options: &ExportOptions,
+) -> Result<(u32, u32), String> {
+  let (width, height) = svg::intrinsic_size(bytes, base_dir)?;
+  let (width, height) = output_size(transform.apply_to_size(width, height), options);
+  // Rasterize before the turn, in the SVG's own axes.
+  Ok(transform.apply_to_size(width, height))
+}
+
+/// A pasted image keeps its original PNG as the lossless editing source even
+/// when the selected filename calls for a different encoder.
+fn save_pixels(
+  source: &[u8],
+  format: ImageFormat,
+  output: Option<OutputFormat>,
+  transform: Transform,
+  size: (u32, u32),
+) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+  use std::borrow::Cow;
+
+  if let Some(target) = output {
+    let options = ExportOptions {
+      format: target,
+      width: size.0,
+      height: size.1,
+      size_rule: SizeRule::Exact,
+      background: if target.supports_alpha() {
+        Background::Transparent
+      } else {
+        Background::White
+      },
+      keep_icc: true,
+    };
+    return encode_export(source, format, transform, None, &options).map(Cow::Owned);
+  }
+  if transform.is_identity() {
+    return Ok(Cow::Borrowed(source));
+  }
+  encode_in_place(source, format, transform)
+    .map(Cow::Owned)
+    .map_err(|error| error.to_string())
 }
 
 /// One checkpoint, ready to run off the UI thread.
@@ -81,11 +125,8 @@ const MIN_SCALE: f32 = 0.05;
 const MAX_SCALE: f32 = 32.0;
 /// One zoom step.
 const ZOOM_STEP: f32 = 1.25;
-/// How long a turn waits before it reaches the file, so a burst of turns is
-/// one write. A draft covers the gap, and closing or quitting flushes it.
+/// Opt-in image autosave groups a burst of turns into one write.
 const SAVE_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
-/// How long the status bar keeps a save message.
-const SAVED_NOTICE: std::time::Duration = std::time::Duration::from_secs(2);
 /// Checkerboard cell size in window pixels.
 const CHECKER_CELL: f32 = 8.0;
 /// Lightness gap between the two checkerboard greys; small enough to stay
@@ -111,7 +152,8 @@ impl ImageBackground {
     match self {
       Self::Checkerboard => Self::White,
       Self::White => Self::Black,
-      Self::Theme | Self::Black => Self::Checkerboard,
+      Self::Black => Self::Theme,
+      Self::Theme => Self::Checkerboard,
     }
   }
 
@@ -131,7 +173,7 @@ impl ImageBackground {
 enum Zoom {
   /// Scaled to fit, never past its own size.
   Fit,
-  /// A fixed scale, where 1.0 is one image pixel per window pixel.
+  /// For a raster, 1.0 is one source pixel per physical screen pixel.
   Scale(f32),
 }
 
@@ -143,6 +185,7 @@ enum Zoom {
 pub struct ImageView {
   path: PathBuf,
   format: ImageFormat,
+  clipboard_output: Option<OutputFormat>,
   /// The bytes the file holds with no transform applied. Every encode starts
   /// here, so turns never stack re-encodings.
   source: std::sync::Arc<Vec<u8>>,
@@ -150,26 +193,31 @@ pub struct ImageView {
   height: u32,
   file_size: u64,
   transform: Transform,
-  /// A turn waiting for the debounce to reach the file.
-  pending_write: bool,
+  /// The file's transform relative to `source`, including after a draft restore.
+  saved_transform: Transform,
+  revision: Revision,
+  reported_dirty: Option<bool>,
   undo_stack: Vec<Transform>,
   redo_stack: Vec<Transform>,
-  /// A short-lived message: what a save or a refused edit did.
+  /// Confirmation of a successful save or export.
   notice: Option<String>,
   notice_task: Option<Task<()>>,
   /// Clipboard pixels with no file yet; a save has to pick a destination.
   untitled: bool,
+  /// The destination picker is open, distinct from the write that follows it.
+  save_panel_open: bool,
   session: SessionId,
   disk: Option<Fingerprint>,
-  saving: bool,
+  deciding: bool,
   closing: bool,
   close_decided: bool,
   /// Reopened from a recovered draft rather than created in this session.
   restored: bool,
-  quitting: bool,
   last_error: Option<String>,
   checkpoint_task: Option<Task<()>>,
-  save_task: Option<Task<()>>,
+  draft_task: Option<Task<()>>,
+  autosave_task: Option<Task<()>>,
+  save_task: Option<Task<bool>>,
   prompt_task: Option<Task<()>>,
   reload_task: Option<Task<()>>,
   watch_task: Option<Task<()>>,
@@ -184,6 +232,9 @@ pub struct ImageView {
   decode_error: Option<String>,
   decode_task: Option<Task<()>>,
   frame_index: usize,
+  paused: bool,
+  adjacent_task: Option<Task<()>>,
+  copy_task: Option<Task<()>>,
   frame_task: Option<Task<()>>,
   zoom: Zoom,
   pan: Point<Pixels>,
@@ -274,13 +325,10 @@ impl ImageView {
     let image = draft.image.unwrap_or(ImageDraft {
       format: ImageFormat::Png,
       transform: Transform::IDENTITY,
+      saved_transform: Transform::IDENTITY,
+      clipboard_output: None,
     });
-    let kind = if image.format == ImageFormat::Svg {
-      DocumentKind::Svg
-    } else {
-      DocumentKind::Image
-    };
-    let size = probe_image(&bytes, kind).map_or((0, 0), |(_, width, height)| (width, height));
+    let size = image_dimensions(&bytes, image.format).unwrap_or((0, 0));
     let mut view = Self::new(
       draft.path.unwrap_or_default(),
       image.format,
@@ -294,6 +342,11 @@ impl ImageView {
     );
     view.start_decode(cx);
     view.restored = true;
+    view.saved_transform = image.saved_transform;
+    view.clipboard_output = image.clipboard_output;
+    if !view.transform.same_orientation(view.saved_transform) {
+      view.undo_stack.push(view.saved_transform);
+    }
     if view.path.as_os_str().is_empty() {
       view.untitled = true;
     } else {
@@ -338,25 +391,30 @@ impl ImageView {
     let mut view = Self {
       path,
       format,
+      clipboard_output: None,
       source: std::sync::Arc::new(bytes),
       width: size.0,
       height: size.1,
       file_size,
       transform,
-      pending_write: false,
+      saved_transform: Transform::IDENTITY,
+      revision: Revision::INITIAL,
+      reported_dirty: None,
       undo_stack: Vec::new(),
       redo_stack: Vec::new(),
       notice: None,
       notice_task: None,
       untitled: false,
+      save_panel_open: false,
       session,
       disk,
-      saving: false,
+      deciding: false,
       closing: false,
       close_decided: false,
-      quitting: false,
       last_error: None,
       checkpoint_task: None,
+      draft_task: None,
+      autosave_task: None,
       save_task: None,
       prompt_task: None,
       reload_task: None,
@@ -371,6 +429,9 @@ impl ImageView {
       decode_error: None,
       decode_task: None,
       frame_index: 0,
+      paused: cx.reduce_motion(),
+      adjacent_task: None,
+      copy_task: None,
       frame_task: None,
       zoom: Zoom::Fit,
       pan: Point::default(),
@@ -428,60 +489,41 @@ impl ImageView {
     cx: &mut Context<Self>,
     on_ready: impl FnOnce(&mut Window, &mut App) + 'static,
   ) {
-    if self.closing {
+    if self.closing || self.deciding {
       return;
     }
-    if !self.is_dirty() {
+    if !self.is_dirty() && self.save_task.is_none() {
+      self.end_session_without_draft(cx);
       on_ready(window, cx);
       return;
     }
-    let answer = window.prompt(
-      gpui_kit::PromptLevel::Warning,
-      &format!("Save changes to {}?", self.title()),
-      Some(self.discard_detail()),
-      &["Save", "Discard", "Cancel"],
-      cx,
-    );
-    self.prompt_task = Some(cx.spawn_in(window, async move |view, cx| match answer.await {
-      Ok(0) => {
-        let save = view.update_in(cx, |view, window, cx| {
-          if view.pending_write {
-            view.write(cx);
-          } else {
-            view.save(&Save, window, cx);
-          }
-          view.save_task.take()
-        });
-        if let Ok(Some(save)) = save {
-          save.await;
-        }
+    let decision = self.decide_leave(window, cx);
+    cx.spawn_in(window, async move |view, cx| {
+      if decision.await {
         let _ = view.update_in(cx, |view, window, cx| {
-          if view.last_error.is_some() {
-            return;
-          }
+          view.end_session_without_draft(cx);
           on_ready(window, cx);
         });
-      },
-      Ok(1) => {
-        let _ = view.update_in(cx, |view, window, cx| {
-          view.checkpoint_task = None;
-          view.remove_draft(cx);
-          on_ready(window, cx);
-        });
-      },
-      _ => {},
-    }));
+      }
+    })
+    .detach();
   }
 
-  pub(crate) fn end_session_without_draft(&mut self, cx: &Context<Self>) {
-    self.checkpoint_task = None;
-    self.remove_draft(cx);
+  fn end_session_without_draft(&mut self, cx: &mut Context<Self>) {
+    self.autosave_task = None;
+    if self.is_dirty() || self.restored {
+      self.remove_draft(cx);
+    }
+    if let Some(cleanup) = self.draft_task.take() {
+      cx.update_default_global::<PendingCleanups, _>(|pending, _| pending.0.push(cleanup));
+    }
   }
 
   /// The left half of the status bar.
   pub fn status_text(&self) -> String {
     let (width, height) = self.transform.apply_to_size(self.width, self.height);
-    let mut text = format!("{width} x {height} · {} · {}", self.format.label(), format_size(self.file_size));
+    let label = self.clipboard_output.map_or_else(|| self.format.label(), OutputFormat::label);
+    let mut text = format!("{width} x {height} · {label} · {}", format_size(self.file_size));
     if let Some(decoded) = &self.decoded {
       let frames = decoded.render.frame_count();
       if frames > 1 {
@@ -494,7 +536,7 @@ impl ImageView {
 
   /// Whether the window holds a change the file does not have.
   pub const fn is_dirty(&self) -> bool {
-    self.untitled || self.pending_write
+    self.untitled || !self.transform.same_orientation(self.saved_transform)
   }
 
   /// The size of the bytes this window holds.
@@ -503,14 +545,24 @@ impl ImageView {
     self.source.len()
   }
 
-  /// Whether a rotation can be written back to this document.
-  const fn can_edit_in_place(&self) -> bool {
-    self.format.can_save_in_place()
+  fn save_restriction(&self) -> Option<&str> {
+    if self.transform.is_identity() {
+      return None;
+    }
+    self.decoded.as_ref()?.save_restriction.as_deref()
   }
 
-  /// The short-lived message in the status bar: a save, or a refused edit.
+  /// Keep Export instructions visible for as long as the turn needs them.
   pub fn notice(&self) -> Option<String> {
-    self.notice.clone()
+    self.notice.clone().or_else(|| {
+      let reason = self.save_restriction()?;
+      let shortcut = if cfg!(target_os = "macos") {
+        "Cmd+Shift+S"
+      } else {
+        "Ctrl+Shift+S"
+      };
+      Some(format!("{reason} ({shortcut})"))
+    })
   }
 
   /// The failure to report in the status bar.
@@ -523,44 +575,39 @@ impl ImageView {
     self.close_decided
   }
 
-  /// Image saves are immediate, so a close never waits on one.
-  pub const fn close_after_save() -> bool {
-    false
-  }
-
   /// Mark the window as quitting; returns whether it was already closing.
   pub const fn begin_quit(&mut self) -> bool {
     let already_closing = self.closing;
     self.closing = true;
-    self.quitting = true;
     already_closing
   }
 
   /// Reopen the window when the quit gate could not flush this draft.
   pub const fn abort_quit(&mut self) {
     self.closing = false;
-    self.quitting = false;
     self.close_decided = false;
   }
 
   /// Write the draft now, so quitting cannot lose an unsaved rotation.
   pub fn flush_checkpoint(&mut self, cx: &Context<Self>) -> Task<Result<(), String>> {
     self.checkpoint_task = None;
-    if let Some(write) = self.flush_pending_write(cx) {
-      return write;
-    }
+    self.autosave_task = None;
     let Some(work) = self.checkpoint_work(cx) else {
       return Task::ready(Ok(()));
     };
-    cx.background_spawn(async move { work() })
+    self.run_draft(work, cx)
   }
 
-  /// Images have no operation chain of their own; saves own their own task.
+  /// Wait for outstanding file and recovery operations.
   pub fn chain_drained(&mut self, cx: &Context<Self>) -> Task<()> {
     let save = self.save_task.take();
+    let draft = self.draft_task.take();
     cx.spawn(async move |_, _| {
       if let Some(save) = save {
         save.await;
+      }
+      if let Some(draft) = draft {
+        draft.await;
       }
     })
   }
@@ -583,6 +630,7 @@ impl ImageView {
 
   /// Replace the background and remember that the choice was deliberate.
   pub fn set_background(&mut self, background: ImageBackground, cx: &mut Context<Self>) {
+    self.clear_message();
     self.background = background;
     self.background_chosen = true;
     self.publish_background(cx.active_window() == Some(self.window_handle), cx);
@@ -680,7 +728,7 @@ impl ImageView {
     let handle = self.window_handle;
     let Some(decoded) = &self.decoded else { return };
     let count = decoded.render.frame_count();
-    if count < 2 {
+    if self.paused || count < 2 {
       return;
     }
     self.frame_task = Some(cx.spawn(async move |view, cx| {
@@ -689,7 +737,7 @@ impl ImageView {
           .read_with(cx, |view, _| {
             view.decoded.as_ref().map(|decoded| {
               let (numerator, denominator) = decoded.render.delay(view.frame_index).numer_denom_ms();
-              std::time::Duration::from_millis(u64::from(numerator.max(20)) / u64::from(denominator.max(1)))
+              std::time::Duration::from_millis((u64::from(numerator) / u64::from(denominator.max(1))).max(20))
             })
           })
           .ok()
@@ -710,168 +758,263 @@ impl ImageView {
     }));
   }
 
-  /// Apply a rotation or flip. A document with a path keeps the file in step,
-  /// the way Preview does; the change is one Cmd+Z away from coming back.
-  fn apply_transform(&mut self, next: Transform, cx: &mut Context<Self>) {
-    if self.closing || next == self.transform {
+  fn animated(&self) -> bool {
+    self.decoded.as_ref().is_some_and(|image| image.render.frame_count() > 1)
+  }
+
+  fn toggle_animation(&mut self, _: &ToggleAnimation, _window: &mut Window, cx: &mut Context<Self>) {
+    self.clear_message();
+    self.paused = !self.paused;
+    self.start_animation(cx);
+    cx.notify();
+  }
+
+  /// Capture the displayed animation frame at the instant of Copy, including
+  /// edits but not the zoom, background or window chrome.
+  fn copy(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
+    let Some(decoded) = &self.decoded else { return };
+    let render = std::sync::Arc::clone(&decoded.render);
+    let frame = self.frame_index;
+    self.clear_message();
+    let handle = self.window_handle;
+    self.copy_task = Some(cx.spawn(async move |view, cx| {
+      let result = cx
+        .background_spawn(async move {
+          use image::ImageEncoder as _;
+          let size = render.size(frame);
+          let mut rgba = render.as_bytes(frame).ok_or("The image frame is unavailable")?.to_vec();
+          for [blue, _, red, _] in rgba.as_chunks_mut::<4>().0 {
+            std::mem::swap(blue, red);
+          }
+          let mut png = Vec::new();
+          image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(
+              &rgba,
+              u32::try_from(size.width.0).map_err(|error| error.to_string())?,
+              u32::try_from(size.height.0).map_err(|error| error.to_string())?,
+              image::ExtendedColorType::Rgba8,
+            )
+            .map_err(|error| error.to_string())?;
+          Ok::<_, String>(gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, png))
+        })
+        .await;
+      let _ = view.update(cx, |view, cx| {
+        match result {
+          Ok(image) => {
+            cx.write_to_clipboard(image.into());
+            view.announce("Copied".to_owned(), cx);
+          },
+          Err(error) => view.last_error = Some(format!("Could not copy: {error}")),
+        }
+        cx.notify();
+      });
+      refresh(handle, cx);
+    }));
+  }
+
+  /// Apply a rotation or flip as one undoable edit.
+  fn apply_transform(&mut self, next: Transform, window: &Window, cx: &mut Context<Self>) {
+    if self.closing || self.deciding || self.export_dialog.is_some() || next == self.transform {
       return;
     }
     self.undo_stack.push(self.transform);
     self.redo_stack.clear();
-    self.settle_transform(next, cx);
+    self.settle_transform(next, window, cx);
   }
 
-  /// Move to `next`, redraw, and persist it however this document can.
-  fn settle_transform(&mut self, next: Transform, cx: &mut Context<Self>) {
+  fn settle_transform(&mut self, next: Transform, window: &Window, cx: &mut Context<Self>) {
+    self.revision = self.revision.next();
+    self.clear_message();
     self.transform = next;
-    self.last_error = None;
-    if self.identity.is_some() {
-      self.present_transform(cx);
-    } else {
-      self.start_decode(cx);
-    }
-    if self.untitled {
+    self.present_transform(cx);
+    self.autosave_task = None;
+    if self.is_dirty() {
       self.schedule_checkpoint(cx);
-    } else if self.can_edit_in_place() {
-      self.pending_write = true;
-      // The draft covers the window between the turn and the write.
-      self.schedule_checkpoint(cx);
-      self.schedule_write(cx);
+      self.schedule_autosave(window, cx);
     } else {
-      self.announce(format!("{} cannot be saved; use File > Export", self.format.label()), cx);
+      self.on_disk_change(cx);
+      self.remove_draft(cx);
     }
     cx.notify();
   }
 
   /// Step back through the rotations and flips applied in this window.
-  fn undo(&mut self, _: &Undo, _window: &mut Window, cx: &mut Context<Self>) {
+  fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+    if self.closing || self.deciding || self.export_dialog.is_some() {
+      return;
+    }
     let Some(previous) = self.undo_stack.pop() else {
       return;
     };
     self.redo_stack.push(self.transform);
-    self.settle_transform(previous, cx);
+    self.settle_transform(previous, window, cx);
   }
 
   /// Step forward again after an undo.
-  fn redo(&mut self, _: &Redo, _window: &mut Window, cx: &mut Context<Self>) {
+  fn redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
+    if self.closing || self.deciding || self.export_dialog.is_some() {
+      return;
+    }
     let Some(next) = self.redo_stack.pop() else {
       return;
     };
     self.undo_stack.push(self.transform);
-    self.settle_transform(next, cx);
+    self.settle_transform(next, window, cx);
   }
 
-  fn rotate_left(&mut self, _: &RotateLeft, _window: &mut Window, cx: &mut Context<Self>) {
-    self.apply_transform(self.transform.rotate_ccw(), cx);
+  fn rotate_left(&mut self, _: &RotateLeft, window: &mut Window, cx: &mut Context<Self>) {
+    self.apply_transform(self.transform.rotate_ccw(), window, cx);
   }
 
-  fn rotate_right(&mut self, _: &RotateRight, _window: &mut Window, cx: &mut Context<Self>) {
-    self.apply_transform(self.transform.rotate_cw(), cx);
+  fn rotate_right(&mut self, _: &RotateRight, window: &mut Window, cx: &mut Context<Self>) {
+    self.apply_transform(self.transform.rotate_cw(), window, cx);
   }
 
-  fn flip_horizontal(&mut self, _: &FlipHorizontal, _window: &mut Window, cx: &mut Context<Self>) {
-    self.apply_transform(self.transform.flip_horizontal(), cx);
+  fn flip_horizontal(&mut self, _: &FlipHorizontal, window: &mut Window, cx: &mut Context<Self>) {
+    self.apply_transform(self.transform.flip_horizontal(), window, cx);
   }
 
-  fn flip_vertical(&mut self, _: &FlipVertical, _window: &mut Window, cx: &mut Context<Self>) {
-    self.apply_transform(self.transform.flip_vertical(), cx);
+  fn flip_vertical(&mut self, _: &FlipVertical, window: &mut Window, cx: &mut Context<Self>) {
+    self.apply_transform(self.transform.flip_vertical(), window, cx);
   }
 
-  /// Cmd+S on a clipboard image picks a destination. A document with a path is
-  /// already saved, so the shortcut has nothing left to do.
+  fn schedule_autosave(&mut self, window: &Window, cx: &Context<Self>) {
+    if self.untitled || self.save_restriction().is_some() || !cx.global::<AppSettings>().0.autosave {
+      return;
+    }
+    self.autosave_task = Some(cx.spawn_in(window, async move |view, cx| {
+      cx.background_executor().timer(SAVE_DELAY).await;
+      let _ = view.update_in(cx, |view, window, cx| {
+        if cx.global::<AppSettings>().0.autosave && view.save_restriction().is_none() {
+          view.save(&Save, window, cx);
+        }
+      });
+    }));
+  }
+
   fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
-    if self.saving || self.closing {
+    if self.save_panel_open {
+      self.announce(crate::window::SAVE_PANEL_OPEN.to_owned(), cx);
+      cx.notify();
       return;
     }
-    if self.untitled {
-      let saved = Self::save_as(window, cx);
-      self.prompt_task = Some(cx.spawn(async move |_, _| {
-        saved.await;
-      }));
+    if self.closing || self.deciding || !self.is_dirty() || self.save_task.is_some() {
       return;
     }
-    if !self.can_edit_in_place() {
-      self.announce(format!("{} cannot be saved; use File > Export", self.format.label()), cx);
+    self.save_task = self.write(window, cx);
+  }
+
+  fn save_panel_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    self.save_panel_open = false;
+    if self.notice.as_deref() == Some(crate::window::SAVE_PANEL_OPEN) {
+      self.notice = None;
+      self.notice_task = None;
       cx.notify();
     }
+    self.refocus(window, cx);
   }
 
-  /// Write a turn that is still waiting on its debounce, now. Returns `None`
-  /// when the file is already up to date.
-  pub fn flush_pending_write(&mut self, cx: &Context<Self>) -> Option<Task<Result<(), String>>> {
-    if !self.pending_write {
+  /// Save the captured transform, never re-encoding an earlier save. A path
+  /// chosen for a clipboard document belongs to it only after the write lands.
+  fn write(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Task<bool>> {
+    self.autosave_task = None;
+    self.clear_message();
+    if self.save_restriction().is_some() {
+      self.open_export(&Export, window, cx);
       return None;
     }
-    self.save_task = None;
-    self.pending_write = false;
+    let prompt = self.untitled.then(|| {
+      self.save_panel_open = true;
+      let directory = dirs::picture_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."));
+      cx.prompt_for_new_path(&directory, Some("Untitled.png"))
+    });
     let source = std::sync::Arc::clone(&self.source);
-    let (format, transform, path) = (self.format, self.transform, self.path.clone());
-    Some(cx.background_spawn(async move {
-      let encoded = if transform.is_identity() {
-        source.as_ref().clone()
-      } else {
-        encode_in_place(&source, format, transform).map_err(|error| error.to_string())?
-      };
-      save_bytes(&path, Revision::INITIAL.next(), &encoded)
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+    let (format, transform, revision) = (self.format, self.transform, self.revision);
+    let (path, disk) = (self.path.clone(), self.disk);
+    let output = self.clipboard_output;
+    let size = transform.apply_to_size(self.width, self.height);
+    Some(cx.spawn_in(window, async move |view, cx| {
+      let result = async {
+        let (path, output, corrected) = if let Some(prompt) = prompt {
+          let answer = prompt.await;
+          let _ = view.update_in(cx, Self::save_panel_closed);
+          match answer {
+            Ok(Ok(Some(path))) => match format_for_path(&path) {
+              Some(OutputFormat::Png) => (path, None, false),
+              Some(format) => (path, Some(format), false),
+              None => (path.with_added_extension("png"), None, true),
+            },
+            Ok(Ok(None)) | Err(_) => return Ok(None),
+            Ok(Err(error)) => return Err(format!("Save As failed: {error}")),
+          }
+        } else {
+          (path, output, false)
+        };
+        cx.background_spawn(async move {
+          if corrected && path.exists() {
+            return Err(format!("{} already exists. Choose a different name.", path.display()));
+          }
+          let bytes = save_pixels(&source, format, output, transform, size)?;
+          if let Some(expected) = disk
+            && Fingerprint::of(&path).ok() != Some(expected)
+          {
+            return Err("The file changed on disk. Use Export to save a copy.".to_owned());
+          }
+          let saved = save_bytes(&path, revision, &bytes).map_err(|error| match error {
+            openit_core::Error::Write { source, .. } => format!("Could not save: {source}"),
+            other => other.to_string(),
+          })?;
+          Ok(Some((path, output, bytes.len(), saved)))
+        })
+        .await
+      }
+      .await;
+      view
+        .update_in(cx, |view, window, cx| {
+          view.save_task = None;
+          cx.notify();
+          window.refresh();
+          match result {
+            Ok(Some((path, output, len, saved))) => {
+              if view.untitled {
+                view.path = path;
+                view.clipboard_output = output;
+                view.untitled = false;
+                view.reported_dirty = None;
+                view.start_watch(window, cx);
+                crate::app_state::record_recent(&view.path, cx);
+              }
+              view.file_size = u64::try_from(len).unwrap_or(u64::MAX);
+              view.disk = Some(saved.fingerprint);
+              view.saved_transform = transform;
+              view.restored = false;
+              if view.is_dirty() {
+                view.schedule_checkpoint(cx);
+                view.schedule_autosave(window, cx);
+              } else {
+                view.remove_draft(cx);
+                view.announce("Saved".to_owned(), cx);
+              }
+              true
+            },
+            Ok(None) => false,
+            Err(error) => {
+              tracing::error!(%error, "image save failed");
+              view.last_error = Some(error);
+              false
+            },
+          }
+        })
+        .unwrap_or(false)
     }))
   }
 
-  /// Let a burst of turns settle, then write once.
-  fn schedule_write(&mut self, cx: &Context<Self>) {
-    self.save_task = Some(cx.spawn(async move |view, cx| {
-      cx.background_executor().timer(SAVE_DELAY).await;
-      let _ = view.update(cx, |view, cx| {
-        if view.pending_write {
-          view.write(cx);
-        }
-      });
-    }));
-  }
-
-  /// Write the source through the current transform. Encoding always starts
-  /// from the bytes the file had, so repeated turns never stack losses and a
-  /// full turn back restores the original file byte for byte.
-  fn write(&mut self, cx: &mut Context<Self>) {
-    self.saving = true;
+  fn clear_message(&mut self) {
     self.last_error = None;
-    cx.notify();
-    let source = std::sync::Arc::clone(&self.source);
-    let format = self.format;
-    let transform = self.transform;
-    let path = self.path.clone();
-    let revision = Revision::INITIAL.next();
-    self.save_task = Some(cx.spawn(async move |view, cx| {
-      let result = cx
-        .background_spawn(async move {
-          let encoded = if transform.is_identity() {
-            source.as_ref().clone()
-          } else {
-            encode_in_place(&source, format, transform)?
-          };
-          let saved = save_bytes(&path, revision, &encoded)?;
-          Ok::<_, openit_core::Error>((encoded.len(), saved))
-        })
-        .await;
-      let _ = view.update(cx, |view, cx| {
-        view.saving = false;
-        match result {
-          Ok((len, saved)) => {
-            view.file_size = u64::try_from(len).unwrap_or(u64::MAX);
-            view.disk = Some(saved.fingerprint);
-            view.pending_write = false;
-            view.remove_draft(cx);
-            view.announce("Saved".to_owned(), cx);
-          },
-          Err(error) => {
-            tracing::error!(%error, "image save failed");
-            view.last_error = Some(error.to_string());
-          },
-        }
-        cx.notify();
-      });
-    }));
+    self.notice = None;
+    self.notice_task = None;
   }
 
   /// Show a message in the status bar, then let it fade.
@@ -879,7 +1022,7 @@ impl ImageView {
     self.notice = Some(message);
     let handle = self.window_handle;
     self.notice_task = Some(cx.spawn(async move |view, cx| {
-      cx.background_executor().timer(SAVED_NOTICE).await;
+      cx.background_executor().timer(crate::window::SAVED_NOTICE).await;
       let _ = view.update(cx, |view, cx| {
         view.notice = None;
         cx.notify();
@@ -888,54 +1031,12 @@ impl ImageView {
     }));
   }
 
-  /// Ask for a destination, then write the pixels there. Resolves to whether the
-  /// file was written.
-  #[expect(
-    clippy::needless_pass_by_ref_mut,
-    reason = "GPUI takes the window and context mutably to spawn the prompt"
-  )]
-  fn save_as(window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
-    let directory = dirs::picture_dir()
-      .or_else(dirs::home_dir)
-      .unwrap_or_else(|| PathBuf::from("."));
-    let prompt = cx.prompt_for_new_path(&directory, Some("Untitled.png"));
-    cx.spawn_in(window, async move |view, cx| {
-      let answer = prompt.await;
-      let _ = view.update_in(cx, |view, window, cx| view.refocus(window, cx));
-      let chosen = match answer {
-        Ok(Ok(Some(path))) => path,
-        Ok(Ok(None)) => return false,
-        Ok(Err(error)) => {
-          let _ = view.update(cx, |view, cx| {
-            view.last_error = Some(format!("Save As failed: {error}"));
-            cx.notify();
-          });
-          return false;
-        },
-        Err(error) => {
-          tracing::debug!(%error, "the save prompt closed without an answer");
-          return false;
-        },
-      };
-      let write = view.update_in(cx, |view, window, cx| {
-        view.path = chosen;
-        view.untitled = false;
-        view.write(cx);
-        view.start_watch(window, cx);
-        view.save_task.take()
-      });
-      let Ok(write) = write else {
-        return false;
-      };
-      if let Some(write) = write {
-        write.await;
-      }
-      view.read_with(cx, |view, _| view.last_error.is_none()).unwrap_or(false)
-    })
-  }
-
   /// Open the export dialog for the image as it is shown.
   fn open_export(&mut self, _: &Export, window: &mut Window, cx: &mut Context<Self>) {
+    if self.export_dialog.is_some() || self.decoded.is_none() {
+      return;
+    }
+    self.clear_message();
     self.dismiss_updates();
     let (width, height) = self.transform.apply_to_size(self.width, self.height);
     let has_alpha = self.decoded.as_ref().is_some_and(|decoded| decoded.has_alpha);
@@ -943,13 +1044,10 @@ impl ImageView {
       .path
       .file_stem()
       .map_or_else(|| "Untitled".to_owned(), |stem| stem.to_string_lossy().into_owned());
-    let dialog = cx.new(|cx| ExportDialog::new((width, height), has_alpha, &stem, window, cx));
+    let has_icc = self.decoded.as_ref().is_some_and(|decoded| decoded.has_icc);
+    let dialog = cx.new(|cx| ExportDialog::new((width, height), has_alpha, &stem, window, cx).with_profile(has_icc));
     cx.subscribe_in(&dialog, window, |view, dialog, event: &ExportEvent, window, cx| match event {
-      ExportEvent::Confirm(options) => {
-        let suggested = dialog.read(cx).suggested_name();
-        view.close_export(window, cx);
-        view.run_export(options.clone(), suggested.as_str(), window, cx);
-      },
+      ExportEvent::Confirm => view.run_export(dialog.clone(), window, cx),
       ExportEvent::Close => view.close_export(window, cx),
     })
     .detach();
@@ -975,7 +1073,7 @@ impl ImageView {
     clippy::needless_pass_by_ref_mut,
     reason = "GPUI takes the window and context mutably to spawn the prompt"
   )]
-  fn run_export(&mut self, options: ExportOptions, suggested: &str, window: &mut Window, cx: &mut Context<Self>) {
+  fn run_export(&mut self, dialog: gpui_kit::Entity<ExportDialog>, window: &mut Window, cx: &mut Context<Self>) {
     let directory = self
       .path
       .parent()
@@ -984,40 +1082,65 @@ impl ImageView {
       .or_else(dirs::picture_dir)
       .or_else(dirs::home_dir)
       .unwrap_or_else(|| PathBuf::from("."));
-    let prompt = cx.prompt_for_new_path(&directory, Some(suggested));
+    let prompt = cx.prompt_for_new_path(&directory, Some(&dialog.read(cx).suggested_name()));
+    let source = self.path.clone();
     let bytes = std::sync::Arc::clone(&self.source);
     let format = self.format;
     let transform = self.transform;
     let base_dir = self.base_dir();
     self.prompt_task = Some(cx.spawn_in(window, async move |view, cx| {
-      let answer = prompt.await;
-      let _ = view.update_in(cx, |view, window, cx| view.refocus(window, cx));
-      let Ok(Ok(Some(target))) = answer else {
+      let target = match prompt.await {
+        Ok(Ok(Some(target))) => target,
+        answer => {
+          let error = answer
+            .ok()
+            .and_then(Result::err)
+            .map(|error| format!("Could not choose a file: {error}"));
+          let _ = view.update_in(cx, |_, window, cx| {
+            dialog.update(cx, |dialog, cx| dialog.resume(error, window, cx));
+          });
+          return;
+        },
+      };
+      let Ok((destination, options)) =
+        view.update(cx, |_, cx| dialog.update(cx, |dialog, cx| dialog.destination(&target, cx)))
+      else {
         return;
       };
-      let name = target
-        .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
       let result = cx
-        .background_spawn(async move { encode_export(&bytes, format, transform, base_dir.as_deref(), &options) })
-        .await
-        .and_then(|encoded| {
-          save_bytes(&target, Revision::INITIAL.next(), &encoded)
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-        });
-      let _ = view.update(cx, |view, cx| {
+        .background_spawn(async move {
+          if destination == source
+            || (!source.as_os_str().is_empty()
+              && destination
+                .canonicalize()
+                .is_ok_and(|path| source.canonicalize().is_ok_and(|original| original == path)))
+          {
+            return Err("Choose a different name to keep the original image.".to_owned());
+          }
+          if destination != target && destination.exists() {
+            return Err(format!("{} already exists. Choose a different name.", destination.display()));
+          }
+          let encoded = encode_export(&bytes, format, transform, base_dir.as_deref(), &options)?;
+          save_bytes(&destination, Revision::INITIAL.next(), &encoded).map_err(|error| error.to_string())?;
+          Ok(destination)
+        })
+        .await;
+      let _ = view.update_in(cx, |view, window, cx| {
         match result {
-          Ok(()) => {
-            view.last_error = None;
+          Ok(path) => {
+            view.close_export(window, cx);
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
             view.announce(format!("Exported {name}"), cx);
           },
           Err(error) => {
             tracing::error!(%error, "export failed");
-            view.last_error = Some(format!("Export failed: {error}"));
+            dialog.update(cx, |dialog, cx| {
+              dialog.resume(Some(format!("Export failed: {error}")), window, cx);
+            });
           },
         }
         cx.notify();
+        window.refresh();
       });
     }));
   }
@@ -1037,6 +1160,8 @@ impl ImageView {
       image: Some(ImageDraft {
         format: self.format,
         transform: self.transform,
+        saved_transform: self.saved_transform,
+        clipboard_output: self.clipboard_output,
       }),
       schema: None,
     };
@@ -1054,30 +1179,47 @@ impl ImageView {
     }
     self.checkpoint_task = Some(cx.spawn(async move |view, cx| {
       cx.background_executor().timer(CHECKPOINT_DELAY).await;
-      let work = view.update(cx, |view, cx| view.checkpoint_work(cx)).ok().flatten();
-      let Some(work) = work else { return };
-      let result = cx.background_spawn(async move { work() }).await;
-      if let Err(error) = result {
+      let _ = view.update(cx, |view, cx| {
+        if let Some(work) = view.checkpoint_work(cx) {
+          view.queue_draft(work, cx);
+        }
+      });
+    }));
+  }
+
+  /// Never let a slower checkpoint recreate a discarded or saved draft.
+  fn run_draft(&mut self, work: CheckpointWork, cx: &Context<Self>) -> Task<Result<(), String>> {
+    let previous = self.draft_task.take();
+    cx.spawn(async move |_, cx| {
+      if let Some(previous) = previous {
+        previous.await;
+      }
+      cx.background_spawn(async move { work() }).await
+    })
+  }
+
+  fn queue_draft(&mut self, work: CheckpointWork, cx: &Context<Self>) {
+    let task = self.run_draft(work, cx);
+    let handle = self.window_handle;
+    self.draft_task = Some(cx.spawn(async move |view, cx| {
+      if let Err(error) = task.await {
+        tracing::error!(%error, "image draft failed");
         let _ = view.update(cx, |view, cx| {
-          view.last_error = Some(format!("Draft could not be written: {error}"));
+          view.last_error = Some(format!("Draft update failed: {error}"));
           cx.notify();
         });
+        refresh(handle, cx);
       }
     }));
   }
 
-  /// Drop this document's draft and its pixels.
-  fn remove_draft(&self, cx: &Context<Self>) {
+  fn remove_draft(&mut self, cx: &Context<Self>) {
+    self.checkpoint_task = None;
     let Some(store) = cx.try_global::<Recovery>().and_then(|recovery| recovery.0.clone()) else {
       return;
     };
     let session = self.session;
-    cx.background_spawn(async move {
-      if let Err(error) = store.remove(session) {
-        tracing::error!(%error, "could not remove the image draft");
-      }
-    })
-    .detach();
+    self.queue_draft(Box::new(move || store.remove(session).map_err(|error| error.to_string())), cx);
   }
 
   /// Ask before dropping an unsaved rotation, then close.
@@ -1087,30 +1229,46 @@ impl ImageView {
 
   /// Whether the window holds an image the user has not yet decided to save or drop.
   pub const fn needs_close_decision(&self) -> bool {
-    self.is_dirty() && !self.closing
+    (self.is_dirty() || self.save_task.is_some() || self.deciding) && !self.closing
   }
 
-  /// Close, asking first when the image has nowhere to go. Resolves to whether the
-  /// window is on its way out: `false` when the user cancels the prompt or Save As.
+  /// Closing, quitting and switching files all wait for the same decision.
   pub(crate) fn request_close_decision(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
     if self.closing {
       return Task::ready(true);
     }
-    if self.pending_write {
-      // The turn is already the user's decision; the close just hurries it.
-      self.write(cx);
-      let save = self.save_task.take();
-      self.close_decided = true;
-      self.save_task = Some(cx.spawn(async move |view, cx| {
-        if let Some(save) = save {
-          save.await;
-        }
-        let _ = view.update(cx, Self::finish_close);
-      }));
-      return Task::ready(true);
+    if self.deciding {
+      return Task::ready(false);
     }
+    let decision = self.decide_leave(window, cx);
+    cx.spawn(async move |view, cx| decision.await && view.update(cx, Self::finish_close).is_ok())
+  }
+
+  fn decide_leave(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
+    self.deciding = true;
+    self.autosave_task = None;
+    let answer = if let Some(save) = self.save_task.take() {
+      cx.spawn_in(window, async move |view, cx| {
+        if !save.await {
+          return false;
+        }
+        match view.update_in(cx, Self::ask_to_save) {
+          Ok(answer) => answer.await,
+          Err(_) => false,
+        }
+      })
+    } else {
+      self.ask_to_save(window, cx)
+    };
+    cx.spawn(async move |view, cx| {
+      let proceed = answer.await;
+      let _ = view.update(cx, |view, _| view.deciding = false);
+      proceed
+    })
+  }
+
+  fn ask_to_save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
     if !self.is_dirty() {
-      self.finish_close(cx);
       return Task::ready(true);
     }
     let answer = window.prompt(
@@ -1120,44 +1278,21 @@ impl ImageView {
       &["Save", "Discard", "Cancel"],
       cx,
     );
-    let (decided, decision) = async_channel::bounded(1);
-    self.prompt_task = Some(cx.spawn_in(window, async move |view, cx| {
-      let proceed = match answer.await {
-        Ok(0) => {
-          let saved = match view.update_in(cx, |_, window, cx| Self::save_as(window, cx)) {
-            Ok(saved) => saved.await,
-            Err(_) => false,
-          };
-          saved
-            && view
-              .update(cx, |view, cx| {
-                view.close_decided = true;
-                view.finish_close(cx);
-              })
-              .is_ok()
-        },
-        Ok(1) => view
-          .update(cx, |view, cx| {
-            view.close_decided = true;
-            view.remove_draft(cx);
-            view.finish_close(cx);
-          })
-          .is_ok(),
-        _ => {
-          let _ = view.update(cx, |view, _| view.close_decided = false);
-          false
-        },
-      };
-      let _ = decided.try_send(proceed);
-    }));
-    cx.spawn(async move |_, _| decision.recv().await.unwrap_or(false))
+    cx.spawn_in(window, async move |view, cx| match answer.await {
+      Ok(0) => match view.update_in(cx, Self::write) {
+        Ok(Some(saved)) => saved.await,
+        Ok(None) | Err(_) => false,
+      },
+      Ok(1) => true,
+      _ => false,
+    })
   }
 
   /// Close the window once the draft decision is settled.
   fn finish_close(&mut self, cx: &mut Context<Self>) {
     self.closing = true;
     self.close_decided = true;
-    self.checkpoint_task = None;
+    self.end_session_without_draft(cx);
     self.reload_task = None;
     let handle = self.window_handle;
     let cleanup = cx.spawn(async move |_, cx| {
@@ -1172,7 +1307,7 @@ impl ImageView {
 
   /// A window close from the platform runs the same prompt.
   fn install_close_guard(window: &Window, cx: &Context<Self>) {
-    // Weak: the platform window outlives the close in gpui-pre, and a strong entity here would keep the document alive with it.
+    // The platform can retain this callback after closing the window. Don't retain the document with it.
     let entity = cx.entity().downgrade();
     window.on_window_should_close(cx, move |window, cx| {
       entity
@@ -1228,25 +1363,40 @@ impl ImageView {
 
   /// Reload a clean document after the file changed underneath it.
   fn on_disk_change(&mut self, cx: &mut Context<Self>) {
-    if self.closing || self.is_dirty() || self.path.as_os_str().is_empty() {
+    if self.closing || self.is_dirty() || self.save_task.is_some() || self.untitled {
       return;
     }
     let path = self.path.clone();
+    let disk = self.disk;
+    let revision = self.revision;
     self.reload_task = Some(cx.spawn(async move |view, cx| {
-      let result = cx.background_spawn(async move { load_image(&path) }).await;
+      let result = cx
+        .background_spawn(async move {
+          if Fingerprint::of(&path).ok() == disk {
+            return None;
+          }
+          Some(load_image(&path))
+        })
+        .await;
+      let Some(result) = result else { return };
       let _ = view.update(cx, |view, cx| {
         match result {
           Ok(loaded) => {
-            if view.closing || view.is_dirty() {
+            if view.closing || view.is_dirty() || view.revision != revision || view.disk != disk {
               return;
+            }
+            if view.export_dialog.take().is_some() {
+              let _ = view.window_handle.update(cx, |_, window, cx| window.focus(&view.focus, cx));
             }
             view.file_size = u64::try_from(loaded.bytes.len()).unwrap_or(u64::MAX);
             view.source = std::sync::Arc::new(loaded.bytes);
             view.format = loaded.format;
+            view.clipboard_output = None;
             view.width = loaded.width;
             view.height = loaded.height;
             view.disk = Some(loaded.disk);
             view.transform = Transform::IDENTITY;
+            view.saved_transform = Transform::IDENTITY;
             view.undo_stack.clear();
             view.redo_stack.clear();
             view.drop_gpu(cx);
@@ -1265,49 +1415,86 @@ impl ImageView {
     Self::on_disk_change(self, cx);
   }
 
-  /// Size of the image in window pixels at 100%: the decoded texture for a
-  /// raster, the document's nominal size for an SVG, whose texture is
-  /// rasterized denser than the window shows it.
-  fn texture_size(&self) -> Option<Size<Pixels>> {
-    let decoded = self.decoded.as_ref()?;
-    if self.format == ImageFormat::Svg && self.width > 0 && self.height > 0 {
-      let (width, height) = self.transform.apply_to_size(self.width, self.height);
-      return Some(size(px(pixels_from_u32(width)), px(pixels_from_u32(height))));
+  /// The original dimensions determine the percentage, even when the GPU
+  /// receives a smaller texture. SVG dimensions are logical units.
+  fn base_size(&self) -> Option<Size<Pixels>> {
+    let (width, height) = self.transform.apply_to_size(self.width, self.height);
+    if width == 0 || height == 0 {
+      return None;
     }
-    let size = decoded
-      .render
-      .size(self.frame_index.min(decoded.render.frame_count().saturating_sub(1)));
-    Some(size_in_pixels(size))
+    let density = if self.format == ImageFormat::Svg {
+      1.
+    } else {
+      self.display_scale
+    };
+    Some(size(
+      px(pixels_from_u32(width) / density),
+      px(pixels_from_u32(height) / density),
+    ))
   }
 
   /// The scale in effect, resolving `Fit` against the current viewport.
   fn scale(&self) -> Option<f32> {
-    let texture = self.texture_size()?;
-    match self.zoom {
-      Zoom::Scale(scale) => Some(scale),
-      Zoom::Fit => {
-        let viewport = self.viewport.get()?;
-        let fit = (viewport.size.width / texture.width).min(viewport.size.height / texture.height);
-        Some(fit.clamp(MIN_SCALE, 1.0))
-      },
-    }
+    let base = self.base_size()?;
+    Some(self.zoom.resolve(base, self.viewport.get()?.size))
   }
 
-  /// Where the image is painted inside `viewport`.
-  fn image_bounds(&self, viewport: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
-    let drawn = self.drawn_size()?;
-    Some(placed(viewport, drawn, clamp_pan(self.pan, viewport.size, drawn)))
+  fn pannable(&self) -> bool {
+    self
+      .viewport
+      .get()
+      .zip(self.drawn_size())
+      .is_some_and(|(viewport, drawn)| drawn.width > viewport.size.width || drawn.height > viewport.size.height)
+  }
+
+  fn horizontal_arrow(&mut self, forward: bool, cx: &mut Context<Self>) {
+    if self.pannable() {
+      self.pan_by(gpui_kit::point(px(if forward { -48. } else { 48. }), px(0.)), cx);
+      return;
+    }
+    if self.untitled || self.deciding || self.closing {
+      return;
+    }
+    self.clear_message();
+    let path = self.path.clone();
+    let window_handle = self.window_handle;
+    self.adjacent_task = Some(cx.spawn(async move |view, cx| {
+      let next = cx
+        .background_spawn(async move {
+          let mut candidates = openit_core::browse::adjacent_images(&path, forward)?;
+          Ok::<_, openit_core::Error>(candidates.find_map(|candidate| {
+            let loaded = load_image(&candidate).ok()?;
+            let decoded = crate::window::decode_for(&loaded, candidate.parent()).ok()?;
+            Some((candidate, loaded, decoded))
+          }))
+        })
+        .await;
+      match next {
+        Ok(Some((path, loaded, decoded))) => {
+          cx.update(|cx| crate::window::show_adjacent_image(path, loaded, decoded, window_handle, cx));
+        },
+        result => {
+          let _ = view.update(cx, |view, cx| {
+            if let Err(error) = result {
+              view.last_error = Some(error.to_string());
+            } else {
+              view.announce(if forward { "Last image" } else { "First image" }.to_owned(), cx);
+            }
+            cx.notify();
+          });
+        },
+      }
+    }));
   }
 
   /// The size the image occupies on screen at the scale in effect.
   fn drawn_size(&self) -> Option<Size<Pixels>> {
-    let texture = self.texture_size()?;
+    let texture = self.base_size()?;
     let scale = self.scale()?;
     Some(size(texture.width * scale, texture.height * scale))
   }
 
   /// The pan in effect, never past the edges of the image.
-  #[cfg(test)]
   pub fn pan(&self) -> Point<Pixels> {
     match (self.viewport.get(), self.drawn_size()) {
       (Some(viewport), Some(drawn)) => clamp_pan(self.pan, viewport.size, drawn),
@@ -1317,13 +1504,9 @@ impl ImageView {
 
   /// Move the image by `delta`, stopping at its edges.
   pub fn pan_by(&mut self, delta: Point<Pixels>, cx: &mut Context<Self>) {
-    self.set_pan(
-      Point {
-        x: self.pan.x + delta.x,
-        y: self.pan.y + delta.y,
-      },
-      cx,
-    );
+    self.clear_message();
+    let pan = self.pan();
+    self.set_pan(Point { x: pan.x + delta.x, y: pan.y + delta.y }, cx);
   }
 
   /// Move the image to `pan`, stopping at its edges.
@@ -1337,40 +1520,43 @@ impl ImageView {
 
   fn set_scale(&mut self, scale: f32, anchor: Option<Point<Pixels>>, cx: &mut Context<Self>) {
     let Some(previous) = self.scale() else { return };
-    let scale = scale.clamp(MIN_SCALE, MAX_SCALE);
-    if let (Some(anchor), Some(viewport)) = (anchor, self.viewport.get())
-      && let Some(bounds) = self.image_bounds(viewport)
-    {
-      // Keep the point under the cursor where it is.
-      let ratio = scale / previous;
-      self.pan.x += (bounds.origin.x - anchor.x) * (ratio - 1.);
-      self.pan.y += (bounds.origin.y - anchor.y) * (ratio - 1.);
-    }
+    let Some(viewport) = self.viewport.get() else {
+      return;
+    };
+    self.clear_message();
+    let scale = scale.clamp(MIN_SCALE.min(previous), MAX_SCALE);
+    let center = viewport.center();
+    let anchor = anchor.unwrap_or(center);
+    let pan = self.pan();
+    let delta = scale / previous - 1.;
+    let offset = Point {
+      x: pan.x + (center.x + pan.x - anchor.x) * delta,
+      y: pan.y + (center.y + pan.y - anchor.y) * delta,
+    };
     self.zoom = Zoom::Scale(scale);
-    // The new scale changes how far the image may travel.
-    self.set_pan(self.pan, cx);
+    self.set_pan(offset, cx);
   }
 
   fn zoom_in(&mut self, _: &ZoomIn, _window: &mut Window, cx: &mut Context<Self>) {
     if let Some(scale) = self.scale() {
-      self.set_scale(scale * ZOOM_STEP, None, cx);
+      self.set_scale(crate::zoom::step(scale, ZOOM_STEP), None, cx);
     }
   }
 
   fn zoom_out(&mut self, _: &ZoomOut, _window: &mut Window, cx: &mut Context<Self>) {
     if let Some(scale) = self.scale() {
-      self.set_scale(scale / ZOOM_STEP, None, cx);
+      self.set_scale(crate::zoom::step(scale, 1. / ZOOM_STEP), None, cx);
     }
   }
 
   fn zoom_to_fit(&mut self, _: &ZoomToFit, _window: &mut Window, cx: &mut Context<Self>) {
+    self.clear_message();
     self.zoom = Zoom::Fit;
     self.pan = Point::default();
     cx.notify();
   }
 
   fn actual_size(&mut self, _: &ActualSize, _window: &mut Window, cx: &mut Context<Self>) {
-    self.pan = Point::default();
     self.set_scale(1.0, None, cx);
   }
 
@@ -1388,14 +1574,16 @@ impl ImageView {
   }
 
   fn open_theme_picker(&mut self, _: &ColorTheme, window: &mut Window, cx: &mut Context<Self>) {
+    self.clear_message();
     self.dismiss_updates();
     if let Some(picker) = self.font_picker.take() {
       picker.update(cx, |picker, cx| picker.finish(window, cx));
     }
     let picker = cx.new(|cx| ThemePicker::new(window, cx));
-    cx.subscribe_in(&picker, window, |view, _, event: &ThemePickerEvent, _window, cx| {
+    cx.subscribe_in(&picker, window, |view, _, event: &ThemePickerEvent, window, cx| {
       if matches!(event, ThemePickerEvent::Close) {
         view.theme_picker = None;
+        view.refocus(window, cx);
         cx.notify();
       }
     })
@@ -1413,6 +1601,7 @@ impl ImageView {
   }
 
   fn open_font_picker(&mut self, slot: FontSlot, window: &mut Window, cx: &mut Context<Self>) {
+    self.clear_message();
     self.dismiss_updates();
     if let Some(picker) = self.theme_picker.take() {
       picker.update(cx, |picker, cx| picker.finish(window, cx));
@@ -1425,9 +1614,10 @@ impl ImageView {
       picker.update(cx, |picker, cx| picker.finish(window, cx));
     }
     let picker = cx.new(|cx| FontPicker::new(slot, window, cx));
-    cx.subscribe_in(&picker, window, |view, _, event: &FontPickerEvent, _window, cx| {
+    cx.subscribe_in(&picker, window, |view, _, event: &FontPickerEvent, window, cx| {
       if matches!(event, FontPickerEvent::Close) {
         view.font_picker = None;
+        view.refocus(window, cx);
         cx.notify();
       }
     })
@@ -1437,12 +1627,14 @@ impl ImageView {
   }
 
   fn open_nearby_picker(&mut self, _: &GoToFile, window: &mut Window, cx: &mut Context<Self>) {
+    self.clear_message();
     self.dismiss_updates();
     let path = (!self.path.as_os_str().is_empty()).then_some(self.path.as_path());
     let picker = cx.new(|cx| NearbyPicker::new(path, window, cx));
-    cx.subscribe_in(&picker, window, |view, _, event: &NearbyPickerEvent, _window, cx| {
+    cx.subscribe_in(&picker, window, |view, _, event: &NearbyPickerEvent, window, cx| {
       if matches!(event, NearbyPickerEvent::Close) {
         view.nearby_picker = None;
+        view.refocus(window, cx);
         cx.notify();
       }
     })
@@ -1494,14 +1686,13 @@ impl ImageView {
   }
 
   fn render_title_row(&self, cx: &Context<Self>) -> impl IntoElement {
-    let theme = cx.theme();
     let title = file_name(
       self.title(),
       self.is_dirty(),
       cx,
       cx.listener(|view, _, window, cx| view.open_nearby_picker(&GoToFile, window, cx)),
     );
-    let mut actions = div()
+    let actions = div()
       .flex()
       .items_center()
       .gap_2()
@@ -1509,16 +1700,14 @@ impl ImageView {
       // them and macOS zooms the window on the second one.
       .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
       .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-    if self.can_edit_in_place() || self.untitled {
-      actions = actions.child(toolbar_button(
-        "rotate-left",
-        Icon::empty().path("icons/rotate-ccw-square.svg"),
-        "Rotate Left",
-        Some("secondary-l"),
-        cx,
-        cx.listener(|view, _, window, cx| view.rotate_left(&RotateLeft, window, cx)),
-      ));
-    }
+    let actions = actions.child(toolbar_button(
+      "rotate-left",
+      Icon::empty().path("icons/rotate-ccw.svg"),
+      "Rotate Left",
+      Some("secondary-l"),
+      cx,
+      cx.listener(|view, _, window, cx| view.rotate_left(&RotateLeft, window, cx)),
+    ));
     // The theme picker lives in View > Color Theme... and Cmd+K Cmd+T.
     let actions = actions.child(toolbar_button(
       match self.background {
@@ -1537,7 +1726,7 @@ impl ImageView {
       cx,
       cx.listener(|view, _, window, cx| view.cycle_background(&CycleBackground, window, cx)),
     ));
-    TitleBar::new().border_0().bg(theme.background).child(
+    title_bar(cx).child(
       div()
         .flex()
         .items_center()
@@ -1573,13 +1762,28 @@ impl ImageView {
         bar.child(div().text_color(theme.danger).child(error))
       })
       .child(div().flex_1())
-      .children(self.zoom_percent().map(|percent| div().child(format!("{percent}%"))))
+      .when(self.animated(), |bar| {
+        bar.child(
+          Button::new("animation")
+            .ghost()
+            .xsmall()
+            .label(if self.paused { "Play" } else { "Pause" })
+            .on_click(cx.listener(|view, _, window, cx| view.toggle_animation(&ToggleAnimation, window, cx))),
+        )
+      })
+      .children(
+        self
+          .zoom_percent()
+          .map(|percent| crate::zoom::menu(percent, "Fit", &self.focus, cx, |view, cx| view.set_scale(2., None, cx))),
+      )
   }
 
   fn render_body(&self, cx: &Context<Self>) -> gpui_kit::AnyElement {
     if let Some(error) = self.decode_error().map(str::to_owned) {
       let theme = cx.theme();
       return div()
+        .key_context("ImageSurface")
+        .track_focus(&self.focus)
         .flex_1()
         .flex()
         .items_center()
@@ -1598,7 +1802,7 @@ impl ImageView {
     let viewport = Rc::clone(&self.viewport);
     let plan = PlanSource {
       decoded: self.decoded.clone(),
-      base: self.texture_size(),
+      base: self.base_size(),
       zoom: self.zoom,
       pan: self.pan,
       frame: self.frame_index,
@@ -1609,6 +1813,17 @@ impl ImageView {
     let muted = cx.theme().muted_foreground;
     div()
       .id("image-surface")
+      .key_context("ImageSurface")
+      .track_focus(&self.focus)
+      .role(gpui_kit::Role::Image)
+      .aria_label(format!("{}, {}", self.title(), self.status_text()))
+      .when(self.pannable(), |surface| {
+        surface.cursor(if self.drag.is_some() {
+          CursorStyle::ClosedHand
+        } else {
+          CursorStyle::OpenHand
+        })
+      })
       .relative()
       .flex_1()
       .min_h_0()
@@ -1629,10 +1844,15 @@ impl ImageView {
               window.refresh();
             }
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
-              paint_background(window, bounds, background, theme_background, checker);
-              if let Some(plan) = plan
-                && let Err(error) =
-                  window.paint_image(bounds, plan.image, Corners::default(), plan.render, plan.frame, false)
+              let Some(plan) = plan else { return };
+              let fill = if background == ImageBackground::Checkerboard {
+                plan.image
+              } else {
+                bounds
+              };
+              paint_background(window, fill, background, theme_background, checker);
+              if let Err(error) =
+                window.paint_image(bounds, plan.image, Corners::default(), plan.render, plan.frame, false)
               {
                 tracing::error!(%error, "painting the image failed");
               }
@@ -1682,8 +1902,12 @@ impl ImageView {
     }
   }
 
-  fn on_mouse_down(&mut self, event: &MouseDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-    self.drag = Some((event.position, self.pan));
+  fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    self.refocus(window, cx);
+    if !self.pannable() {
+      return;
+    }
+    self.drag = Some((event.position, self.pan()));
     cx.notify();
   }
 
@@ -1740,11 +1964,21 @@ fn refresh(handle: gpui_kit::AnyWindowHandle, cx: &mut gpui_kit::AsyncApp) {
   }
 }
 
+impl Zoom {
+  fn resolve(self, base: Size<Pixels>, viewport: Size<Pixels>) -> f32 {
+    match self {
+      Self::Scale(scale) => scale,
+      Self::Fit => (viewport.width / base.width)
+        .min(viewport.height / base.height)
+        .clamp(f32::EPSILON, 1.),
+    }
+  }
+}
+
 /// The view state one painted frame reads, captured before layout.
 struct PlanSource {
   decoded: Option<DocumentImage>,
-  /// The image's size at 100% (`ImageView::texture_size`): an SVG's nominal
-  /// size, not the denser texture it was rasterized at.
+  /// The size at 100%, independent of the texture's resolution.
   base: Option<Size<Pixels>>,
   zoom: Zoom,
   pan: Point<Pixels>,
@@ -1757,12 +1991,7 @@ impl PlanSource {
     let decoded = self.decoded.as_ref()?;
     let frame = self.frame.min(decoded.render.frame_count().saturating_sub(1));
     let base = self.base?;
-    let scale = match self.zoom {
-      Zoom::Scale(scale) => scale,
-      Zoom::Fit => (viewport.size.width / base.width)
-        .min(viewport.size.height / base.height)
-        .clamp(MIN_SCALE, 1.0),
-    };
+    let scale = self.zoom.resolve(base, viewport.size);
     let drawn = size(base.width * scale, base.height * scale);
     Some(PaintPlan {
       image: placed(viewport, drawn, clamp_pan(self.pan, viewport.size, drawn)),
@@ -1802,19 +2031,10 @@ fn paint_background(
   window.paint_quad(gpui_kit::fill(bounds, gpui_kit::checkerboard(dark, CHECKER_CELL)));
 }
 
-/// Device pixels as window pixels. Textures are capped well inside `i16`.
-fn size_in_pixels(size: Size<DevicePixels>) -> Size<Pixels> {
-  gpui_kit::size(px(pixels_of(size.width)), px(pixels_of(size.height)))
-}
-
-/// One device pixel count as an exact `f32`.
-fn pixels_of(value: DevicePixels) -> f32 {
-  f32::from(i16::try_from(value.0).unwrap_or(i16::MAX))
-}
-
-/// A pixel count as an exact `f32`; image edges stay far below `u16::MAX`.
+/// Split into exact halves before rounding to the nearest representable `f32`.
 fn pixels_from_u32(value: u32) -> f32 {
-  f32::from(u16::try_from(value).unwrap_or(u16::MAX))
+  let [a, b, c, d] = value.to_be_bytes();
+  f32::from(u16::from_be_bytes([a, b])).mul_add(65536., f32::from(u16::from_be_bytes([c, d])))
 }
 
 /// The header size turned to match the orientation the decoder produced, so
@@ -1871,17 +2091,39 @@ pub(crate) fn format_size(bytes: u64) -> String {
 }
 
 impl Render for ImageView {
-  fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+  fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    self.display_scale = window.scale_factor();
+    if self.viewport.get().is_none() {
+      // Seed Fit before layout. The canvas replaces this with its measured
+      // bounds, including any warning row, as soon as layout finishes.
+      let size = window.viewport_size();
+      self.viewport.set(Some(Bounds::new(
+        Point::default(),
+        gpui_kit::size(
+          size.width,
+          (size.height - TITLE_BAR_HEIGHT - window.rem_size() * 1.5).max(px(1.)),
+        ),
+      )));
+    }
+    if self.reported_dirty != Some(self.is_dirty()) {
+      crate::window::report_document((!self.untitled).then_some(&self.path), self.is_dirty(), window, cx);
+      self.reported_dirty = Some(self.is_dirty());
+    }
     let theme = cx.theme();
-    div()
+    crate::window::window_frame()
       .key_context("ImageView")
-      .track_focus(&self.focus)
       .on_action(cx.listener(Self::zoom_in))
       .on_action(cx.listener(Self::zoom_out))
       .on_action(cx.listener(Self::zoom_to_fit))
       .on_action(cx.listener(Self::actual_size))
       .on_action(cx.listener(Self::cycle_background))
       .on_action(cx.listener(Self::choose_background))
+      .when(self.animated(), |root| root.on_action(cx.listener(Self::toggle_animation)))
+      .when(self.decoded.is_some(), |root| root.on_action(cx.listener(Self::copy)))
+      .on_action(cx.listener(|view, _: &ImageLeft, _, cx| view.horizontal_arrow(false, cx)))
+      .on_action(cx.listener(|view, _: &ImageRight, _, cx| view.horizontal_arrow(true, cx)))
+      .on_action(cx.listener(|view, _: &ImageUp, _, cx| view.pan_by(gpui_kit::point(px(0.), px(48.)), cx)))
+      .on_action(cx.listener(|view, _: &ImageDown, _, cx| view.pan_by(gpui_kit::point(px(0.), px(-48.)), cx)))
       .on_action(cx.listener(Self::open_theme_picker))
       .on_action(cx.listener(Self::open_ui_font_picker))
       .on_action(cx.listener(Self::open_code_font_picker))
@@ -1891,16 +2133,15 @@ impl Render for ImageView {
       .on_action(cx.listener(Self::flip_horizontal))
       .on_action(cx.listener(Self::flip_vertical))
       .on_action(cx.listener(Self::save))
+      .when(!self.untitled, |root| {
+        root.on_action(cx.listener(|view, _: &RevealFile, _, cx| {
+          cx.reveal_path(&view.path);
+        }))
+      })
       .on_action(cx.listener(Self::close))
-      .on_action(cx.listener(Self::open_export))
+      .when(self.decoded.is_some(), |root| root.on_action(cx.listener(Self::open_export)))
       .on_action(cx.listener(Self::undo))
       .on_action(cx.listener(Self::redo))
-      .on_key_down(cx.listener(|view, event: &gpui_kit::KeyDownEvent, window, cx| {
-        if view.export_dialog.is_some() && event.keystroke.key == "escape" {
-          view.close_export(window, cx);
-          cx.stop_propagation();
-        }
-      }))
       .on_drop(cx.listener(|_, paths: &ExternalPaths, _, cx| apply_external_paths(paths, cx)))
       .drag_over::<ExternalPaths>(|style, _, _, cx| external_paths_ring(style, cx))
       .relative()
@@ -1911,6 +2152,7 @@ impl Render for ImageView {
       .font_family(theme.font_family.clone())
       .text_color(theme.foreground)
       .child(self.render_title_row(cx))
+      .children(crate::settings::warning(cx))
       .child(self.render_body(cx))
       .child(self.render_status_bar(cx))
       .children(self.theme_picker.clone().map(IntoElement::into_any_element))
@@ -1931,7 +2173,7 @@ mod tests {
     CHECKER_CONTRAST, ImageBackground, ImageView, PlanSource, SAVE_DELAY, Zoom, checker_lightness, format_size,
     oriented_size,
   };
-  use crate::actions::{ActualSize, CycleBackground, RotateRight, ZoomIn, ZoomToFit};
+  use crate::actions::{ActualSize, CycleBackground, RotateRight, Save, ZoomIn, ZoomToFit};
   use crate::document_view::tests::install_globals;
   use crate::session::CHECKPOINT_DELAY;
 
@@ -1976,6 +2218,256 @@ mod tests {
   }
 
   #[gpui_kit::test]
+  fn a_capped_photo_uses_source_pixels_at_high_density(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (_dir, _store) = install_globals(cx);
+    let doc = tempfile::tempdir().unwrap();
+    let path = write_png(doc.path(), "strip.png", 6000, 8, 255);
+    let (view, cx) = open(cx, path.clone(), load_image(&path).unwrap());
+    view.update(cx, |view, _| {
+      view.display_scale = 2.;
+      let viewport = gpui_kit::Bounds::new(Point::default(), gpui_kit::size(px(900.), px(600.)));
+      view.viewport.set(Some(viewport));
+      assert_eq!(view.zoom_percent(), Some(30));
+      view.zoom = Zoom::Scale(1.);
+      assert_eq!(view.drawn_size().unwrap(), gpui_kit::size(px(3000.), px(4.)));
+      assert_eq!(view.zoom_percent(), Some(100));
+    });
+  }
+
+  #[gpui_kit::test]
+  fn zoom_keeps_the_same_image_pixel_under_the_pointer_or_keyboard_center(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (_dir, _store) = install_globals(cx);
+    let doc = tempfile::tempdir().unwrap();
+    let path = write_png(doc.path(), "p.png", 400, 400, 255);
+    let (view, cx) = open(cx, path.clone(), load_image(&path).unwrap());
+    view.update(cx, |view, cx| {
+      let viewport = gpui_kit::Bounds::new(gpui_kit::point(px(10.), px(40.)), gpui_kit::size(px(200.), px(200.)));
+      view.viewport.set(Some(viewport));
+      view.display_scale = 1.;
+      let pixel = |view: &ImageView, point: Point<_>| {
+        let bounds = super::placed(viewport, view.drawn_size().unwrap(), view.pan());
+        let scale = view.scale().unwrap();
+        (point - bounds.origin) / scale
+      };
+      let pointer = gpui_kit::point(px(80.), px(160.));
+      let before = pixel(view, pointer);
+      view.set_scale(1., Some(pointer), cx);
+      assert_eq!(pixel(view, pointer), before);
+      view.pan_by(gpui_kit::point(px(-10.), px(10.)), cx);
+      let before = pixel(view, pointer);
+      view.set_scale(2., Some(pointer), cx);
+      assert_eq!(pixel(view, pointer), before);
+      let before = pixel(view, viewport.center());
+      view.set_scale(2.5, None, cx);
+      assert_eq!(pixel(view, viewport.center()), before);
+    });
+  }
+
+  #[gpui_kit::test]
+  fn copy_captures_the_turned_frame_as_png_with_alpha(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (_dir, _store) = install_globals(cx);
+    let doc = tempfile::tempdir().unwrap();
+    let path = write_png(doc.path(), "p.png", 8, 4, 123);
+    let (_view, cx) = open(cx, path.clone(), load_image(&path).unwrap());
+    cx.dispatch_action(RotateRight);
+    cx.dispatch_action(gpui_kit::component::input::Copy);
+    cx.run_until_parked();
+    let clipboard = cx.read_from_clipboard().unwrap();
+    let gpui_kit::ClipboardEntry::Image(image) = &clipboard.entries()[0] else {
+      panic!("expected an image")
+    };
+    assert_eq!(image::guess_format(&image.bytes).unwrap(), image::ImageFormat::Png);
+    let copied = image::load_from_memory(&image.bytes).unwrap().into_rgba8();
+    assert_eq!(copied.dimensions(), (4, 8));
+    assert_eq!(copied.get_pixel(0, 0).0, [10, 20, 30, 123]);
+  }
+
+  #[gpui_kit::test]
+  fn arrows_pan_instead_of_switching_a_zoomed_image(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (_dir, _store) = install_globals(cx);
+    cx.update(crate::bind_keys);
+    let doc = tempfile::tempdir().unwrap();
+    let path = write_png(doc.path(), "a.png", 256, 256, 255);
+    write_png(doc.path(), "b.png", 8, 8, 255);
+    let (view, cx) = open(cx, path.clone(), load_image(&path).unwrap());
+    view.update(cx, |view, cx| view.set_scale(16., None, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("right down");
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |view, _| view.pan().x < px(0.) && view.pan().y < px(0.)));
+    assert_eq!(
+      cx.update(|window, cx| window.root::<ImageView>().flatten().unwrap().read(cx).title()),
+      "a.png"
+    );
+    cx.simulate_keystrokes("up left");
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |view, _| view.pan()), Point::default());
+  }
+
+  #[gpui_kit::test]
+  fn folder_arrows_respect_unsaved_work_and_skip_text(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (_dir, _store) = install_globals(cx);
+    cx.update(crate::bind_keys);
+    let doc = tempfile::tempdir().unwrap();
+    let path = write_png(doc.path(), "a.png", 4, 2, 255);
+    std::fs::write(doc.path().join("b.txt"), "notes").unwrap();
+    std::fs::write(doc.path().join("a-broken.png"), b"not an image").unwrap();
+    std::fs::write(doc.path().join("a-broken.svg"), b"<svg><bad>").unwrap();
+    std::fs::File::create(doc.path().join("b-large.jpg"))
+      .unwrap()
+      .set_len(openit_core::document::MAX_IMAGE_BYTES + 1)
+      .unwrap();
+    write_png(doc.path(), "C.png", 5, 3, 255);
+    let (_view, cx) = open(cx, path.clone(), load_image(&path).unwrap());
+    std::fs::write(doc.path().join("d-broken.png"), b"not an image").unwrap();
+    let title = |cx: &mut VisualTestContext| {
+      cx.update(|window, cx| window.root::<ImageView>().flatten().unwrap().read(cx).title())
+    };
+    cx.dispatch_action(RotateRight);
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    assert_eq!(title(cx), "a.png");
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    cx.simulate_prompt_answer("Discard");
+    cx.run_until_parked();
+    assert_eq!(title(cx), "C.png");
+    assert_eq!(image::open(&path).unwrap().into_rgba8().dimensions(), (4, 2));
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    assert_eq!(title(cx), "C.png");
+    assert!(!cx.has_pending_prompt());
+    cx.simulate_keystrokes("left");
+    cx.run_until_parked();
+    assert_eq!(title(cx), "a.png");
+  }
+
+  #[gpui_kit::test]
+  fn reduced_motion_pauses_animation_until_space(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (_dir, _store) = install_globals(cx);
+    cx.update(|cx| {
+      crate::bind_keys(cx);
+      cx.set_reduce_motion(true);
+    });
+    let doc = tempfile::tempdir().unwrap();
+    let path = doc.path().join("loop.gif");
+    let mut gif = Vec::new();
+    {
+      let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+      for value in [0, 255] {
+        let frame = image::Frame::from_parts(
+          image::RgbaImage::from_pixel(3, 2, image::Rgba([value, 0, 0, 255])),
+          0,
+          0,
+          image::Delay::from_numer_denom_ms(100, 1),
+        );
+        encoder.encode_frame(frame).unwrap();
+      }
+    }
+    std::fs::write(&path, gif).unwrap();
+    let (view, cx) = open(cx, path.clone(), load_image(&path).unwrap());
+    let frame_delay = std::time::Duration::from_millis(105);
+    cx.executor().advance_clock(frame_delay);
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |view, _| view.frame_index), 0);
+    cx.simulate_keystrokes("space");
+    cx.run_until_parked();
+    cx.executor().advance_clock(frame_delay);
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |view, _| view.frame_index), 1);
+    cx.simulate_keystrokes("space");
+    cx.executor().advance_clock(frame_delay);
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |view, _| view.frame_index), 1);
+  }
+
+  #[gpui_kit::test]
+  fn export_panel_cancel_keeps_options_and_a_typed_suffix_controls_the_bytes(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (_dir, _store) = install_globals(cx);
+    cx.update(crate::bind_keys);
+    let doc = tempfile::tempdir().unwrap();
+    let path = write_png(doc.path(), "p.png", 8, 4, 255);
+    let (view, cx) = open(cx, path.clone(), load_image(&path).unwrap());
+    cx.dispatch_action(crate::actions::Export);
+    cx.run_until_parked();
+    cx.dispatch_action(RotateRight);
+    cx.dispatch_action(gpui_kit::component::input::Undo);
+    cx.dispatch_action(gpui_kit::component::input::Redo);
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |view, _| view.is_dirty()));
+    let dialog = view.read_with(cx, |view, _| view.export_dialog.clone().unwrap());
+    dialog.update_in(cx, |dialog, window, cx| {
+      dialog.set_preset(crate::export_dialog::Preset::Half, window, cx);
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.simulate_new_path_selection(|_| None);
+    cx.run_until_parked();
+    assert_eq!(dialog.read_with(cx, super::ExportDialog::output_size), (4, 2));
+    let jpeg = doc.path().join("result.JPEG");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.simulate_new_path_selection(|_| Some(jpeg.clone()));
+    cx.run_until_parked();
+    let bytes = std::fs::read(jpeg).unwrap();
+    assert_eq!(image::guess_format(&bytes).unwrap(), image::ImageFormat::Jpeg);
+    assert_eq!(image::load_from_memory(&bytes).unwrap().into_rgb8().dimensions(), (4, 2));
+    cx.dispatch_action(crate::actions::Export);
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.simulate_new_path_selection(|_| Some(doc.path().join("copy.unknown")));
+    cx.run_until_parked();
+    assert!(!doc.path().join("copy.unknown").exists());
+    let png = std::fs::read(doc.path().join("copy.unknown.png")).unwrap();
+    assert_eq!(
+      image::load_from_memory(&png).unwrap().into_rgba8().get_pixel(0, 0).0,
+      [10, 20, 30, 255]
+    );
+    assert_eq!(image::guess_format(&png).unwrap(), image::ImageFormat::Png);
+    assert!(cx.update(|window, cx| view.read(cx).focus.is_focused(window)));
+  }
+
+  #[gpui_kit::test]
+  fn tab_moves_between_export_controls_and_escape_restores_the_image(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (_dir, _store) = install_globals(cx);
+    cx.update(crate::bind_keys);
+    let doc = tempfile::tempdir().unwrap();
+    let path = write_png(doc.path(), "p.png", 8, 4, 255);
+    let (view, cx) = open(cx, path.clone(), load_image(&path).unwrap());
+    cx.dispatch_action(crate::actions::Export);
+    cx.run_until_parked();
+    let focus = cx.update(|window, cx| window.focused(cx).unwrap());
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert!(!cx.update(|window, _| focus.is_focused(window)));
+    cx.simulate_keystrokes("shift-tab");
+    cx.run_until_parked();
+    assert!(cx.update(|window, _| focus.is_focused(window)));
+    // Go past the last choice. Escape still belongs to the dialog, not the
+    // image window or a button behind it.
+    cx.simulate_keystrokes("tab tab tab tab");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |view, _| view.export_dialog.is_none()));
+    assert!(cx.update(|window, cx| view.read(cx).focus.is_focused(window)));
+    cx.dispatch_action(RotateRight);
+    assert!(view.read_with(cx, |view, _| view.is_dirty()));
+  }
+
+  #[gpui_kit::test]
   fn an_opened_png_reports_its_metadata(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let (_dir, _store) = install_globals(cx);
@@ -2006,6 +2498,8 @@ mod tests {
     assert_eq!(view.read_with(cx, |view, _| view.background()), ImageBackground::White);
     cx.dispatch_action(CycleBackground);
     assert_eq!(view.read_with(cx, |view, _| view.background()), ImageBackground::Black);
+    cx.dispatch_action(CycleBackground);
+    assert_eq!(view.read_with(cx, |view, _| view.background()), ImageBackground::Theme);
     cx.dispatch_action(CycleBackground);
     assert_eq!(view.read_with(cx, |view, _| view.background()), ImageBackground::Checkerboard);
   }
@@ -2140,7 +2634,7 @@ mod tests {
   }
 
   #[gpui_kit::test]
-  fn rotating_writes_the_file_after_the_pause(cx: &mut TestAppContext) {
+  fn rotating_keeps_a_draft_until_an_explicit_save(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let (_dir, store) = install_globals(cx);
     let doc = tempfile::tempdir().unwrap();
@@ -2157,6 +2651,10 @@ mod tests {
     assert!(view.read_with(cx, |view, _| view.is_dirty()), "the write is still pending");
 
     cx.executor().advance_clock(SAVE_DELAY);
+    cx.run_until_parked();
+    assert_eq!(image::open(&path).unwrap().into_rgba8().dimensions(), (2, 1));
+    assert_eq!(store.list().unwrap().len(), 1);
+    cx.dispatch_action(Save);
     cx.run_until_parked();
 
     let written = image::open(&path).unwrap().into_rgba8();
@@ -2179,15 +2677,24 @@ mod tests {
 
     let (view, cx) = open(cx, path.clone(), loaded);
     cx.dispatch_action(RotateRight);
-    cx.executor().advance_clock(SAVE_DELAY);
+    cx.dispatch_action(Save);
     cx.run_until_parked();
     assert_ne!(std::fs::read(&path).unwrap(), original);
+    view.update(cx, ImageView::notify_disk_change_for_test);
+    cx.run_until_parked();
 
     cx.dispatch_action(gpui_kit::component::input::Undo);
-    cx.executor().advance_clock(SAVE_DELAY);
+    cx.dispatch_action(Save);
     cx.run_until_parked();
 
     assert_eq!(std::fs::read(&path).unwrap(), original, "undo puts the original bytes back");
+    assert!(!view.read_with(cx, |view, _| view.is_dirty()));
+    cx.dispatch_action(gpui_kit::component::input::Redo);
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |view, _| view.is_dirty()));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    cx.dispatch_action(gpui_kit::component::input::Undo);
+    cx.run_until_parked();
     assert_eq!(
       view.read_with(cx, |view, _| view.status_text()).split(" · ").next(),
       Some("4 x 2")
@@ -2203,7 +2710,7 @@ mod tests {
     let loaded = load_image(&path).unwrap();
     let original = std::fs::read(&path).unwrap();
 
-    let (_view, cx) = open(cx, path.clone(), loaded);
+    let (view, cx) = open(cx, path.clone(), loaded);
     for _ in 0..4 {
       cx.dispatch_action(RotateRight);
       cx.run_until_parked();
@@ -2217,7 +2724,29 @@ mod tests {
     cx.executor().advance_clock(SAVE_DELAY);
     cx.run_until_parked();
 
+    assert!(!view.read_with(cx, |view, _| view.is_dirty()));
     assert_eq!(std::fs::read(&path).unwrap(), original);
+  }
+
+  #[gpui_kit::test]
+  fn a_half_turn_and_two_flips_cancel_without_reencoding(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (_dir, store) = install_globals(cx);
+    let doc = tempfile::tempdir().unwrap();
+    let path = write_png(doc.path(), "p.png", 6, 3, 255);
+    let original = std::fs::read(&path).unwrap();
+    let (view, cx) = open(cx, path.clone(), load_image(&path).unwrap());
+    cx.dispatch_action(RotateRight);
+    cx.dispatch_action(RotateRight);
+    cx.dispatch_action(crate::actions::FlipHorizontal);
+    cx.executor().advance_clock(CHECKPOINT_DELAY);
+    cx.run_until_parked();
+    assert_eq!(store.list().unwrap().len(), 1);
+    cx.dispatch_action(crate::actions::FlipVertical);
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |view, _| view.is_dirty()));
+    assert_eq!(store.list().unwrap(), []);
+    assert_eq!(std::fs::read(path).unwrap(), original);
   }
 
   #[gpui_kit::test]
@@ -2243,7 +2772,7 @@ mod tests {
   }
 
   #[gpui_kit::test]
-  fn closing_writes_a_pending_turn_without_asking(cx: &mut TestAppContext) {
+  fn closing_a_turn_can_cancel_then_save(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let (_dir, store) = install_globals(cx);
     let doc = tempfile::tempdir().unwrap();
@@ -2257,36 +2786,145 @@ mod tests {
     cx.dispatch_action(crate::actions::CloseWindow);
     cx.run_until_parked();
 
-    assert!(!cx.has_pending_prompt(), "the turn was the decision; the close just writes it");
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1);
+    assert_eq!(image::open(&path).unwrap().into_rgba8().dimensions(), (4, 2));
+    assert!(!cx.simulate_close());
+    cx.simulate_prompt_answer("Save");
+    cx.run_until_parked();
     assert_eq!(cx.windows().len(), 0);
     assert_eq!(image::open(&path).unwrap().into_rgba8().dimensions(), (2, 4));
     assert!(store.list().unwrap().is_empty(), "{:?}", store.list());
   }
 
   #[gpui_kit::test]
-  fn the_app_quit_hook_writes_a_pending_turn(cx: &mut TestAppContext) {
+  fn a_failed_save_stops_close_quit_and_go_to_file(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (_dir, store) = install_globals(cx);
+    let doc = tempfile::tempdir().unwrap();
+    let path = write_png(doc.path(), "p.png", 4, 2, 255);
+    let nearby = write_png(doc.path(), "q.png", 8, 8, 255);
+    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&path, permissions).unwrap();
+    let (view, cx) = open(cx, path.clone(), load_image(&path).unwrap());
+    cx.dispatch_action(RotateRight);
+    cx.executor().advance_clock(CHECKPOINT_DELAY);
+    cx.run_until_parked();
+
+    assert!(!cx.simulate_close());
+    cx.simulate_prompt_answer("Save");
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1);
+    assert!(view.read_with(cx, |view, _| view.is_dirty()
+      && view.last_error().is_some_and(|e| e.contains("read-only"))));
+
+    let quit = cx.cx.update(crate::request_quit);
+    cx.run_until_parked();
+    cx.simulate_prompt_answer("Save");
+    cx.run_until_parked();
+    assert!(!cx.foreground_executor().block_test(quit));
+
+    cx.update(|window, cx| crate::window::replace_document(nearby.clone(), window, cx));
+    cx.run_until_parked();
+    cx.simulate_prompt_answer("Save");
+    cx.run_until_parked();
+    assert!(cx.update(|window, cx| window.root::<ImageView>().flatten().unwrap().read(cx).path() == path));
+    assert_eq!(store.list().unwrap().len(), 1);
+    assert_eq!(image::open(&path).unwrap().into_rgba8().dimensions(), (4, 2));
+
+    cx.update(|window, cx| crate::window::replace_document(nearby, window, cx));
+    cx.run_until_parked();
+    cx.simulate_prompt_answer("Discard");
+    cx.run_until_parked();
+    assert_eq!(
+      cx.update(|window, cx| window.root::<ImageView>().flatten().unwrap().read(cx).title()),
+      "q.png"
+    );
+    assert_eq!(store.list().unwrap(), []);
+  }
+
+  #[gpui_kit::test]
+  fn restoring_an_unsaved_undo_keeps_the_saved_orientation_and_original_bytes(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (_dir, store) = install_globals(cx);
+    let doc = tempfile::tempdir().unwrap();
+    let path = write_png(doc.path(), "p.png", 5, 3, 255);
+    let original = std::fs::read(&path).unwrap();
+    let (_view, first) = open(cx, path.clone(), load_image(&path).unwrap());
+    first.dispatch_action(RotateRight);
+    first.dispatch_action(Save);
+    first.run_until_parked();
+    first.dispatch_action(gpui_kit::component::input::Undo);
+    first.executor().advance_clock(CHECKPOINT_DELAY);
+    first.run_until_parked();
+    let draft = store.list().unwrap().pop().unwrap();
+    let bytes = store.read_blob(draft.session).unwrap();
+    let (view, cx) = cx.add_window_view(|window, cx| ImageView::restore(draft, bytes, window, cx));
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |view, _| view.is_dirty()));
+    assert_eq!(image::open(&path).unwrap().into_rgba8().dimensions(), (3, 5));
+    cx.dispatch_action(gpui_kit::component::input::Undo);
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |view, _| view.is_dirty()));
+    cx.dispatch_action(gpui_kit::component::input::Redo);
+    cx.dispatch_action(Save);
+    cx.run_until_parked();
+    assert_eq!(std::fs::read(path).unwrap(), original);
+    assert_eq!(store.list().unwrap(), []);
+  }
+
+  #[gpui_kit::test]
+  fn autosave_writes_only_after_the_last_turn_settles(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let (_dir, _store) = install_globals(cx);
     let doc = tempfile::tempdir().unwrap();
     let path = write_png(doc.path(), "p.png", 4, 2, 255);
     let loaded = load_image(&path).unwrap();
 
-    let (_view, cx) = open(cx, path.clone(), loaded);
+    cx.update(|cx| crate::settings::SettingsStore::update(cx, |settings| settings.autosave = true));
+    let (view, cx) = open(cx, path.clone(), loaded);
     cx.dispatch_action(RotateRight);
     cx.run_until_parked();
-
-    // What `App::on_app_quit` runs, whichever way the application is quit.
-    let writes = cx.cx.update(crate::flush_pending_image_writes);
-    assert_eq!(writes.len(), 1);
-    for write in writes {
-      cx.foreground_executor().block_test(write).unwrap();
-    }
+    cx.executor().advance_clock(SAVE_DELAY / 2);
+    cx.dispatch_action(crate::actions::FlipHorizontal);
+    cx.run_until_parked();
+    cx.executor().advance_clock(SAVE_DELAY / 2);
+    cx.run_until_parked();
+    assert_eq!(image::open(&path).unwrap().into_rgba8().dimensions(), (4, 2));
+    cx.executor().advance_clock(SAVE_DELAY / 2);
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |view, _| view.is_dirty()));
 
     assert_eq!(image::open(&path).unwrap().into_rgba8().dimensions(), (2, 4));
   }
 
   #[gpui_kit::test]
-  fn quitting_writes_a_pending_turn(cx: &mut TestAppContext) {
+  fn discarding_before_autosave_never_changes_the_source(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (_dir, store) = install_globals(cx);
+    cx.update(|cx| crate::settings::SettingsStore::update(cx, |settings| settings.autosave = true));
+    let doc = tempfile::tempdir().unwrap();
+    let path = write_png(doc.path(), "p.png", 4, 2, 255);
+    let original = std::fs::read(&path).unwrap();
+    let (_view, cx) = open(cx, path.clone(), load_image(&path).unwrap());
+    cx.dispatch_action(RotateRight);
+    cx.executor().advance_clock(CHECKPOINT_DELAY);
+    cx.run_until_parked();
+    assert!(!cx.simulate_close());
+    cx.executor().advance_clock(SAVE_DELAY);
+    cx.run_until_parked();
+    cx.simulate_prompt_answer("Discard");
+    cx.run_until_parked();
+    assert_eq!(std::fs::read(path).unwrap(), original);
+    assert_eq!(store.list().unwrap(), []);
+    assert_eq!(cx.windows().len(), 0);
+  }
+
+  #[gpui_kit::test]
+  fn quitting_asks_before_saving_a_turn(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let (_dir, _store) = install_globals(cx);
     let doc = tempfile::tempdir().unwrap();
@@ -2298,6 +2936,9 @@ mod tests {
     cx.run_until_parked();
 
     let quit = cx.cx.update(crate::request_quit);
+    cx.run_until_parked();
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("Save");
     cx.run_until_parked();
 
     assert!(cx.foreground_executor().block_test(quit));
@@ -2317,6 +2958,9 @@ mod tests {
     let (view, cx) = open(cx, path.clone(), loaded);
     cx.dispatch_action(RotateRight);
     cx.run_until_parked();
+    cx.executor().advance_clock(SAVE_DELAY);
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |view, _| view.is_dirty()));
 
     assert_eq!(std::fs::read(&path).unwrap(), source, "the file is untouched");
     assert_eq!(
@@ -2328,6 +2972,101 @@ mod tests {
     assert!(
       notice.is_some_and(|notice| notice.contains("Export")),
       "the window says where an SVG can be written"
+    );
+    cx.dispatch_action(Save);
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |view, _| view.export_dialog.is_some()));
+    assert_eq!(std::fs::read(path).unwrap(), source);
+  }
+
+  #[gpui_kit::test]
+  fn a_turn_cannot_overwrite_an_external_edit(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (_dir, store) = install_globals(cx);
+    let doc = tempfile::tempdir().unwrap();
+    let path = write_png(doc.path(), "p.png", 4, 2, 255);
+    let (view, cx) = open(cx, path.clone(), load_image(&path).unwrap());
+    cx.dispatch_action(RotateRight);
+    cx.executor().advance_clock(CHECKPOINT_DELAY);
+    cx.run_until_parked();
+    write_png(doc.path(), "p.png", 128, 128, 255);
+    let replacement = std::fs::read(&path).unwrap();
+    view.update(cx, ImageView::notify_disk_change_for_test);
+    cx.dispatch_action(Save);
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |view, _| view.is_dirty() && view.last_error().is_some()));
+    assert_eq!(store.list().unwrap().len(), 1);
+    assert_eq!(std::fs::read(path).unwrap(), replacement);
+  }
+
+  #[gpui_kit::test]
+  fn undoing_the_last_turn_adopts_a_pending_external_edit(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (_dir, _store) = install_globals(cx);
+    let doc = tempfile::tempdir().unwrap();
+    let path = write_png(doc.path(), "p.png", 4, 2, 255);
+    let (view, cx) = open(cx, path.clone(), load_image(&path).unwrap());
+    cx.dispatch_action(RotateRight);
+    write_png(doc.path(), "p.png", 32, 11, 255);
+    view.update(cx, ImageView::notify_disk_change_for_test);
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |view, _| view.is_dirty()));
+    cx.dispatch_action(gpui_kit::component::input::Undo);
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |view, _| (view.width, view.height)), (32, 11));
+    cx.dispatch_action(RotateRight);
+    cx.dispatch_action(Save);
+    cx.run_until_parked();
+    assert_eq!(image::open(path).unwrap().into_rgba8().dimensions(), (11, 32));
+  }
+
+  #[gpui_kit::test]
+  fn clipboard_export_waits_for_alpha_detection(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (_dir, _store) = install_globals(cx);
+    cx.update(crate::bind_keys);
+    let doc = tempfile::tempdir().unwrap();
+    let bytes = std::fs::read(write_png(doc.path(), "alpha.png", 8, 4, 92)).unwrap();
+    let (view, cx) = cx.add_window_view(|window, cx| {
+      let mut view = ImageView::from_clipboard(bytes, (8, 4), window, cx);
+      view.open_export(&crate::actions::Export, window, cx);
+      view
+    });
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |view, _| view.export_dialog.is_none()));
+    cx.dispatch_action(crate::actions::Export);
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let target = doc.path().join("copy.png");
+    cx.simulate_new_path_selection(|_| Some(target.clone()));
+    cx.run_until_parked();
+    let image = image::open(target).unwrap().into_rgba8();
+    assert_eq!(image.get_pixel(0, 0).0, [10, 20, 30, 92]);
+  }
+
+  #[gpui_kit::test]
+  fn a_reload_dismisses_export_instead_of_applying_stale_dimensions(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (_dir, _store) = install_globals(cx);
+    let doc = tempfile::tempdir().unwrap();
+    let path = write_png(doc.path(), "p.png", 8, 4, 255);
+    let (view, cx) = open(cx, path.clone(), load_image(&path).unwrap());
+    cx.dispatch_action(crate::actions::Export);
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |view, _| view.export_dialog.is_some()));
+    write_png(doc.path(), "p.png", 12, 20, 127);
+    view.update(cx, ImageView::notify_disk_change_for_test);
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |view, _| view.export_dialog.is_none()));
+    assert!(cx.update(|window, cx| view.read(cx).focus.is_focused(window)));
+    cx.dispatch_action(crate::actions::Export);
+    cx.run_until_parked();
+    let dialog = view.read_with(cx, |view, _| view.export_dialog.clone().unwrap());
+    assert_eq!(dialog.read_with(cx, super::ExportDialog::output_size), (12, 20));
+    assert_eq!(
+      dialog.read_with(cx, |dialog, cx| dialog.options(cx).background),
+      super::Background::Transparent
     );
   }
 
@@ -2414,6 +3153,87 @@ mod tests {
     );
   }
 
+  #[gpui_kit::test]
+  fn a_clipboard_jpeg_stays_jpeg_across_turns_and_draft_recovery(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (_dir, store) = install_globals(cx);
+    cx.update(crate::bind_keys);
+    let doc = tempfile::tempdir().unwrap();
+    let source = write_png(doc.path(), "source.png", 8, 4, 255);
+    let bytes = std::fs::read(source).unwrap();
+    let path = doc.path().join("saved.jpg");
+    let (view, first) = cx.add_window_view(|window, cx| ImageView::from_clipboard(bytes, (8, 4), window, cx));
+    first.run_until_parked();
+    first.simulate_keystrokes("secondary-s secondary-s");
+    assert_eq!(
+      view.read_with(first, |view, _| view.notice()).as_deref(),
+      Some(crate::window::SAVE_PANEL_OPEN)
+    );
+    first.run_until_parked();
+    first.simulate_new_path_selection(|_| Some(path.clone()));
+    first.run_until_parked();
+    let original = std::fs::read(&path).unwrap();
+    assert_eq!(image::guess_format(&original).unwrap(), image::ImageFormat::Jpeg);
+    first.dispatch_action(RotateRight);
+    first.executor().advance_clock(CHECKPOINT_DELAY);
+    first.run_until_parked();
+    let draft = store.list().unwrap().pop().unwrap();
+    let bytes = store.read_blob(draft.session).unwrap();
+    let (_restored, cx) = cx.add_window_view(|window, cx| ImageView::restore(draft, bytes, window, cx));
+    cx.run_until_parked();
+    cx.dispatch_action(Save);
+    cx.run_until_parked();
+    assert_eq!(image::open(&path).unwrap().into_rgb8().dimensions(), (4, 8));
+    assert_eq!(
+      image::guess_format(&std::fs::read(&path).unwrap()).unwrap(),
+      image::ImageFormat::Jpeg
+    );
+    cx.dispatch_action(gpui_kit::component::input::Undo);
+    cx.dispatch_action(Save);
+    cx.run_until_parked();
+    assert_eq!(std::fs::read(path).unwrap(), original);
+  }
+
+  #[gpui_kit::test]
+  fn clipboard_save_adopts_the_path_only_after_a_successful_write(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (_dir, store) = install_globals(cx);
+    let doc = tempfile::tempdir().unwrap();
+    let source = write_png(doc.path(), "source.png", 4, 2, 255);
+    let bytes = std::fs::read(source).unwrap();
+    let path = doc.path().join("Screenshot at 10.32.15.png");
+    let (view, cx) = cx.add_window_view(|window, cx| ImageView::from_clipboard(bytes, (4, 2), window, cx));
+    cx.dispatch_action(RotateRight);
+    cx.executor().advance_clock(CHECKPOINT_DELAY);
+    cx.run_until_parked();
+    assert!(!cx.simulate_close());
+    cx.simulate_prompt_answer("Save");
+    cx.run_until_parked();
+    cx.simulate_new_path_selection(|_| None);
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1);
+    cx.dispatch_action(Save);
+    cx.run_until_parked();
+    cx.simulate_new_path_selection(|_| Some(doc.path().join("missing/photo.png")));
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |view, _| view.is_dirty()
+      && view.path().as_os_str().is_empty()
+      && view.last_error().is_some()));
+    assert_eq!(
+      cx.update(|_, cx| crate::app_state::recent(cx)),
+      Vec::<std::path::PathBuf>::new()
+    );
+    assert_eq!(store.list().unwrap().len(), 1);
+    cx.dispatch_action(Save);
+    cx.run_until_parked();
+    cx.simulate_new_path_selection(|_| Some(doc.path().join("Screenshot at 10.32.15")));
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |view, _| !view.is_dirty() && view.path() == path));
+    assert_eq!(image::open(&path).unwrap().into_rgba8().dimensions(), (2, 4));
+    assert_eq!(cx.update(|_, cx| crate::app_state::recent(cx)), vec![path]);
+    assert_eq!(store.list().unwrap(), []);
+  }
+
   #[test]
   fn a_non_png_clipboard_image_becomes_png() {
     let mut jpeg = Vec::new();
@@ -2440,5 +3260,8 @@ mod tests {
     cx.simulate_keystrokes("cmd-p");
     cx.run_until_parked();
     assert!(view.read_with(cx, |view, _| view.nearby_picker.is_some()));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.update(|window, cx| view.read(cx).focus.is_focused(window)));
   }
 }

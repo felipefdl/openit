@@ -10,12 +10,11 @@ use futures::{FutureExt as _, future::Shared};
 use gpui_kit::{
   App, AppContext, Context, Entity, EntityId, ImageCache, ImageCacheError, RenderImage, Resource, Task, Window, hash,
 };
-use image::{Frame, Rgba, RgbaImage};
 use openit_core::cache::MAX_RESOURCE_BYTES;
 use openit_core::resource::{self, Decision, DenyReason, DomainFamily, Resolved};
 
 use crate::cache::ResourceCacheHandle;
-use crate::fetch::Fetcher;
+use crate::fetch::{FetchError, Fetcher};
 use crate::image_decode::{self, Decoded};
 use crate::settings::AppSettings;
 
@@ -121,12 +120,10 @@ pub enum Entry {
   Loading(Shared<Task<Result<LoadResult, ImageCacheError>>>),
   /// A decoded image.
   Ready(Arc<RenderImage>),
-  /// The resource failed to read or decode; it renders the shared placeholder.
-  Failed,
+  /// The load error is also the signal for the toolkit to show alt text.
+  Failed(ImageCacheError),
   /// The resource is waiting for permission from this family.
   AwaitingPermission(DomainFamily),
-  /// The resolver or permission policy refused the resource; it renders the shared placeholder.
-  Denied(DenyReason),
 }
 #[derive(Clone)]
 pub(crate) enum LoadResult {
@@ -145,7 +142,7 @@ pub struct DocumentImageCache {
   owner: EntityId,
   resources: HashMap<u64, Resource>,
   notifications: HashMap<u64, Task<()>>,
-  placeholder: Option<Arc<RenderImage>>,
+  problems: std::collections::BTreeMap<u64, gpui_kit::SharedString>,
   ready: ReadyBudget,
 }
 impl DocumentImageCache {
@@ -163,7 +160,7 @@ impl DocumentImageCache {
       owner,
       resources: HashMap::new(),
       notifications: HashMap::new(),
-      placeholder: None,
+      problems: std::collections::BTreeMap::new(),
       ready: ReadyBudget::default(),
     })
   }
@@ -229,7 +226,7 @@ impl DocumentImageCache {
     let reference = match resource {
       Resource::Uri(uri) => uri.to_string(),
       _ => {
-        return Some(Ok(self.insert_denied(resource_hash, DenyReason::Malformed)));
+        return Some(Err(self.insert_denied(resource_hash, &DenyReason::Malformed, cx)));
       },
     };
     let resolved = resource::resolve(&reference, self.base_dir.as_deref());
@@ -255,13 +252,12 @@ impl DocumentImageCache {
         self.ready.touch(resource_hash);
         return Some(Ok(image));
       },
-      // Failed and denied images show the shared placeholder, not an empty gap.
-      Some(Entry::Failed) => return Some(Ok(self.placeholder_image())),
-      Some(Entry::Denied(reason)) => {
-        tracing::trace!(%reason, "document image denied");
-        return Some(Ok(self.placeholder_image()));
+      Some(Entry::Failed(error)) => return Some(Err(error.clone())),
+      // The permission bar asks; the image only shows its alt text meanwhile.
+      Some(Entry::AwaitingPermission(family)) => {
+        return Some(Err(other_error(format!("waiting for permission to load from {family}"))));
       },
-      Some(Entry::AwaitingPermission(_)) | None => return None,
+      None => return None,
     }?;
     match result {
       Ok(LoadResult::CacheMiss(resolved)) => self.apply_decision(resource_hash, resolved, window, cx),
@@ -271,8 +267,9 @@ impl DocumentImageCache {
       },
       Err(error) => {
         tracing::debug!(%error, "document image failed to load");
-        self.entries.insert(resource_hash, Entry::Failed);
-        Some(Ok(self.placeholder_image()))
+        self.report_problem(resource_hash, &image_reason(&error), cx);
+        self.entries.insert(resource_hash, Entry::Failed(error.clone()));
+        Some(Err(error))
       },
     }
   }
@@ -285,7 +282,7 @@ impl DocumentImageCache {
     cx: &mut App,
   ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
     match resource::decide(&resolved, &cx.global::<AppSettings>().0) {
-      Decision::Deny(reason) => Some(Ok(self.insert_denied(resource_hash, reason))),
+      Decision::Deny(reason) => Some(Err(self.insert_denied(resource_hash, &reason, cx))),
       Decision::Ask(family) => {
         let Some(resource) = self.resources.get(&resource_hash).cloned() else {
           return Some(Err(other_error("resource was dropped before permission request")));
@@ -344,23 +341,22 @@ impl DocumentImageCache {
     resolved: Resolved,
     family: Option<DomainFamily>,
     window: &Window,
-    cx: &App,
+    cx: &mut App,
   ) {
     let task = match resolved {
       Resolved::Local(path) => cx.background_spawn(async move { decode_local(&path).map(LoadResult::Image) }),
       Resolved::Remote(url) => {
         let Some(family) = family else {
           tracing::debug!(%url, "remote image URL has no host");
-          self.entries.insert(resource_hash, Entry::Failed);
+          self
+            .entries
+            .insert(resource_hash, Entry::Failed(other_error("Image URL has no host")));
           return;
         };
         let fetcher = Arc::clone(&cx.global::<Fetcher>().0);
         let cache = cx.try_global::<ResourceCacheHandle>().map(|cache| Arc::clone(&cache.0));
         cx.background_spawn(async move {
-          let bytes = fetcher
-            .fetch(url.clone(), family)
-            .await
-            .map_err(|error| other_error(error.to_string()))?;
+          let bytes = fetcher.fetch(url.clone(), family).await.map_err(fetch_error)?;
           let image = decode_bytes(&bytes, None)?;
           if let Some(cache) = cache
             && let Err(error) = cache.put(&url, &bytes)
@@ -371,7 +367,7 @@ impl DocumentImageCache {
         })
       },
       Resolved::Denied(reason) => {
-        self.entries.insert(resource_hash, Entry::Denied(reason));
+        self.insert_denied(resource_hash, &reason, cx);
         return;
       },
     }
@@ -400,15 +396,68 @@ impl DocumentImageCache {
         continue;
       };
       self.remove_ready(resource_hash, cx);
+      self.problems.remove(&resource_hash);
       self.notifications.remove(&resource_hash);
       let _ = self.load(&resource, window, cx);
     }
   }
 
-  fn insert_denied(&mut self, resource_hash: u64, reason: DenyReason) -> Arc<RenderImage> {
-    let image = self.placeholder_image();
-    self.entries.insert(resource_hash, Entry::Denied(reason));
-    image
+  fn insert_denied(&mut self, resource_hash: u64, reason: &DenyReason, cx: &mut App) -> ImageCacheError {
+    self.report_problem(resource_hash, &format!("blocked: {reason}"), cx);
+    let error = other_error(reason.to_string());
+    self.entries.insert(resource_hash, Entry::Failed(error.clone()));
+    error
+  }
+
+  fn report_problem(&mut self, key: u64, reason: &str, cx: &mut App) {
+    // Keep credentials, query strings and embedded data out of the status bar.
+    let file = self.resources.get(&key).and_then(|resource| {
+      let Resource::Uri(uri) = resource else {
+        return None;
+      };
+      let path = uri.as_ref().split(['?', '#']).next()?;
+      let name = path.rsplit('/').next()?;
+      (!name.is_empty() && !name.contains([':', '@']) && name.len() <= 120).then_some(name)
+    });
+    let message = format!("{} {reason}", file.unwrap_or("Image"));
+    self.problems.insert(key, message.into());
+    // An image can finish during paint, after the status bar was laid out.
+    let owner = self.owner;
+    cx.defer(move |cx| cx.notify(owner));
+  }
+
+  pub(crate) fn problem(&self) -> Option<&gpui_kit::SharedString> {
+    self.problems.values().next()
+  }
+
+  pub(crate) fn problem_details(&self) -> String {
+    self
+      .problems
+      .iter()
+      .map(|(key, message)| match self.entries.get(key) {
+        Some(Entry::Failed(ImageCacheError::Io(error))) => format!("{message}: {error}"),
+        Some(Entry::Failed(ImageCacheError::Other(error))) if error.chain().len() > 1 => {
+          format!("{message}: {}", error.root_cause())
+        },
+        _ => message.to_string(),
+      })
+      .collect::<Vec<_>>()
+      .join("\n")
+  }
+
+  /// A new preview can fix a broken image or remove its reference. Keep
+  /// successfully loaded images; ask the policy again for failures still in use.
+  pub(crate) fn forget_failures(&mut self) {
+    self.entries.retain(|key, entry| {
+      if matches!(entry, Entry::Failed(_)) {
+        self.problems.remove(key);
+        self.resources.remove(key);
+        self.notifications.remove(key);
+        false
+      } else {
+        true
+      }
+    });
   }
 
   fn insert_ready(&mut self, resource_hash: u64, image: Arc<RenderImage>, cx: &mut App) {
@@ -435,10 +484,6 @@ impl DocumentImageCache {
     }
   }
 
-  fn placeholder_image(&mut self) -> Arc<RenderImage> {
-    self.placeholder.get_or_insert_with(make_placeholder).clone()
-  }
-
   pub(crate) fn release(&mut self, cx: &mut App) {
     for entry in std::mem::take(&mut self.entries).into_values() {
       if let Entry::Ready(image) = entry {
@@ -450,11 +495,7 @@ impl DocumentImageCache {
     self.ready = ReadyBudget::default();
     self.resources.clear();
     self.notifications.clear();
-    if let Some(image) = self.placeholder.take() {
-      cx.drop_image(image, None);
-      #[cfg(test)]
-      RELEASED_IMAGE_COUNT.fetch_add(1, Ordering::Relaxed);
-    }
+    self.problems.clear();
   }
 
   #[cfg(test)]
@@ -470,15 +511,6 @@ pub(crate) fn reset_released_image_count_for_test() {
 #[cfg(test)]
 pub(crate) fn released_image_count_for_test() -> usize {
   RELEASED_IMAGE_COUNT.load(Ordering::Relaxed)
-}
-fn make_placeholder() -> Arc<RenderImage> {
-  let image = RgbaImage::from_fn(64, 64, |x, y| {
-    let edge = x < 2 || y < 2 || x >= 62 || y >= 62;
-    let diagonal = x.abs_diff(y) <= 1;
-    let shade = if edge || diagonal { 80 } else { 160 };
-    Rgba([shade, shade, shade, 255])
-  });
-  Arc::new(RenderImage::new(vec![Frame::new(image)]))
 }
 
 impl ImageCache for DocumentImageCache {
@@ -501,7 +533,7 @@ fn decode_local(path: &Path) -> Result<Arc<RenderImage>, ImageCacheError> {
 fn decode_bytes(bytes: &[u8], svg_dir: Option<&Path>) -> Result<Arc<RenderImage>, ImageCacheError> {
   match image_decode::decode(bytes, svg_dir) {
     Decoded::Raster(image) => Ok(image),
-    Decoded::Unsupported => Err(other_error("unsupported image")),
+    Decoded::Unsupported => Err(other_error("is damaged or uses an unsupported format")),
   }
 }
 
@@ -528,12 +560,38 @@ fn read_local(path: &Path) -> Result<Vec<u8>, ImageCacheError> {
     .read_to_end(&mut bytes)
     .map_err(io_error)?;
   let Ok(size) = u64::try_from(bytes.len()) else {
-    return Err(other_error("image exceeds the maximum size"));
+    return Err(other_error("is too large"));
   };
   if size > image_decode::MAX_IMAGE_BYTES {
-    return Err(other_error("image exceeds the maximum size"));
+    return Err(other_error("is too large"));
   }
   Ok(bytes)
+}
+
+fn image_reason(error: &ImageCacheError) -> String {
+  match error {
+    ImageCacheError::Io(error) => match error.kind() {
+      ErrorKind::NotFound => "not found".to_owned(),
+      ErrorKind::PermissionDenied => "access denied".to_owned(),
+      ErrorKind::InvalidInput => "is not a regular file".to_owned(),
+      _ => format!("could not be read: {}", error.kind()),
+    },
+    ImageCacheError::Other(error) => error.to_string(),
+    _ => "could not be loaded".to_owned(),
+  }
+}
+
+fn fetch_error(error: FetchError) -> ImageCacheError {
+  let message = match error {
+    FetchError::Status(404 | 410) => "not found",
+    FetchError::Status(401 | 403) => "access denied",
+    FetchError::Status(_) => "could not be downloaded from the server",
+    FetchError::RedirectLeftFamily(_) => "blocked a redirect to another site",
+    FetchError::TooManyRedirects => "redirected too many times",
+    FetchError::TooLarge => "is too large",
+    FetchError::Transport(_) => "could not be downloaded",
+  };
+  ImageCacheError::Other(Arc::new(gpui_kit::private::anyhow::Error::msg(error).context(message)))
 }
 
 fn io_error(error: std::io::Error) -> ImageCacheError {

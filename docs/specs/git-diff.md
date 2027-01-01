@@ -12,7 +12,7 @@ A text file with uncommitted git changes shows what changed without leaving Open
 
 ## Stack
 
-- `gpui_kit::component::diff` (`Diff`, `DiffState`, `DiffFile::parse`, `DiffMode`): already in the tree through gpui-kit 0.8.1; parses a git patch and highlights by language.
+- `gpui_kit::component::diff` (`Diff`, `DiffState`, `DiffFile::parse`, `DiffMode`) parses a git patch, highlights by language, and steps through changes.
 - The `git` binary through `std::process::Command`: no new crate.
 
 ## Decisions
@@ -42,9 +42,9 @@ Decide alone: the marker and button icons, tooltip wording, test placement, log 
 ### 2. Diff button and diff view
 
 - After: 1
-- Button beside Edit/Preview in `render_title_row`, shown only while the patch is non-empty; it opens a unified `Diff` with `DiffFile::with_language` set from the document language.
-- View > Show Changes and Cmd/Ctrl+Shift+D (bind `cmd-shift-d` and `ctrl-shift-d` like the existing pairs in `main.rs`) do the same.
-- Turning the diff off returns to the previous mode; while the diff shows, the Edit/Preview button also leaves it. The status bar hides in the diff as it does in Markdown preview.
+- The title bar button appears only with a non-empty patch. It opens a read-only `Diff` in the selected layout with `DiffFile::with_language` set from the document language.
+- `View > Show Changes` and Cmd/Ctrl+Shift+D do the same. While the diff is open, Previous Change (Cmd/Ctrl+Shift+G) and Next Change (Cmd/Ctrl+G) appear beside the toggle. The shortcuts step through changes instead of Find matches.
+- Turning the diff off returns to the previous mode; the Edit/Preview button also leaves it. The usual preview status rules apply. A dirty document always shows `Unsaved edits are not included` because the comparison uses the file on disk.
 - The patch reloads on open, on save, and on the file-watch pump; when it becomes empty while the diff shows, the window returns to the previous mode and the button disappears.
 - Add a dated line to `docs/specs/application-architecture.md`.
 - Done when:
@@ -106,3 +106,4 @@ Decide alone: the marker and button icons, tooltip wording, test placement, log 
 | 2026-10-28 | 5 | Dispatched | Inline on main, start 29d0352 |
 | 2026-10-28 | 5 | Executor decided | `diff_layout` is an app-wide persisted setting mirroring `markdown_preview_width`, since menu checkmarks come from Settings; the submenu is named Diff Layout. |
 | 2026-10-28 | 5 | Completed | Committed on main |
+| 2027-01-01 | 2 | Updated | Previous Change and Next Change step through the saved diff. The status bar explains when the diff excludes unsaved edits. |

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Every way a file reaches OpenIt ends in the same place: the `openit` and `oi` commands, a drop on a window or on the app icon, Finder or Explorer "Open with", the Dock, and an empty window waiting for any of them. Today each command invocation is a separate process and a launch with no paths shows nothing. This spec makes one running instance own every request and gives the empty launch a window. Extends [Windows, opening, and the shell](application-architecture.md#windows-opening-and-the-shell).
+The `openit` and `oi` commands, a drop on a window or app icon, Finder or Explorer "Open with", and the Dock all send requests to one running instance. A launch without paths or drafts opens an empty window. Extends [Windows, opening, and the shell](application-architecture.md#windows-opening-and-the-shell).
 
 ## Scope
 
@@ -13,19 +13,20 @@ Every way a file reaches OpenIt ends in the same place: the `openit` and `oi` co
 
 - `interprocess` 2.4.7, default features: Unix domain socket on macOS and Linux, named pipe on Windows, one API. std has no named pipes. License `0BSD OR Apache-2.0`, both in `deny.toml`.
 - `serde_json` (already a dependency) for the one-line request.
-- gpui-pre 0.3.10 `ExternalPaths` with `on_drop`, `App::on_open_urls`, `App::on_reopen`. The test platform panics on the last two, so both sit behind a seam the tests drive, like `handoff::SystemOpener`.
-- gpui 0.2.2 `Window::replace_root` for filling the empty window in place, as `replace_document` already does.
+- GPUI 0.3.0 `ExternalPaths` with `on_drop`, `App::on_open_urls`, `App::on_reopen`, and `Window::replace_root` for filling an empty window in place. The OS callbacks sit behind a seam the tests drive, like `handoff::SystemOpener`.
 - cargo-packager 0.11.8 `[[package.metadata.packager.file-associations]]` for the macOS document types, the Windows "Open with" list, and the Linux `.desktop` MIME entries.
 - Installer logic for command-line symlinks, elevation (`osascript ... with administrator privileges`, `pkexec`), and a Windows shim plus user PATH entry.
 
 ## Decisions
 
-- The commands are symlinks to the app binary, not a launcher script and not a URL scheme: the binary is named `OpenIt`, so no lowercase `openit` exists anywhere today; a binary that checks the socket first forwards its own arguments, which avoids a separate launcher script.
+- The `OpenIt` binary forwards its own arguments. macOS command links and the Linux and Windows package wrappers all invoke that binary.
 - Client before GPUI: the process tries the socket before initializing the application, so a forward costs one connect and exits in well under a second with no second Dock icon.
 - One routing rule for every entry point: an open request fills an empty window when one exists (first path) and opens a new window per remaining path; a path already open focuses its window; a refused path goes to the [system handoff](system-handoff.md). `openit` with no paths is a request for one empty window.
+- `File > Open Recent` shows up to 15 files, newest first, and Clear Menu. Successful opens, replacements, recovery, and saves to a new path update the list. A missing recent file gives a warning and is removed. Matching file names include their folders in the list and window titles. The list and window size live in `state.toml`, not `settings.toml`.
+- If OpenIt cannot open a path, a prompt in the requesting window or an empty window names the path and reason. A failed file picker or clipboard decode also reports its error. Reader refusals still use the [system handoff](system-handoff.md).
 - The install modal is one view of installed state with an Apply button, not an Install/Uninstall pair: the checkboxes show what is installed, and Apply makes the filesystem match them.
 - The modal is its own small window: `OpenIt > Install Command Line Tools...` must work on macOS with no document window open, and hosting it in four root views is four copies.
-- The modal and its menu item exist on macOS only: gpui draws native menus on macOS alone, and the `.deb` and NSIS installers already have an install step, so those packages ship the commands.
+- The install modal and its menu item exist on macOS only. The `.deb` and NSIS installers ship the commands. Windows and Linux expose the other application menus through the title-row Menu button or F10.
 - File associations declare exactly the extensions `kind.rs` accepts, `Editor` role for text and images (OpenIt writes both) and `Viewer` for PDF; the Dock accepts drops only for declared types.
 - Nonexistent paths are refused by the client with a message, not created: creating files is a product decision this spec does not make.
 - Socket and protocol live in `openit_core::ipc`, GPUI-free, so the tests use real sockets; installation lives in the app crate, because it is shell and process logic, not document logic.
@@ -67,8 +68,8 @@ Stop and report: `interprocess` failing `cargo deny` or not building on one of t
 
 ### 3. The empty window and reopen
 
-- A fourth root view beside `DocumentView`, `ImageView`, and `PdfView`; the window helpers dispatch on it. A launch with no paths and no drafts opens one. Layout, centered in the window: `assets/brand/openit-glyph.svg` at 80 px in `ActivePalette.mark` at 0.6 opacity (already embedded), an outline `Button` labeled "Select a file", visible at rest, that dispatches `OpenFile`, and one muted 12 px line under it reading "or drag and drop a file, or paste". No status bar. Title "OpenIt", no dirty marker. Everything else in the window stays quiet.
-- Filling: the first path of any open request replaces this window's root through `Window::replace_root` (the `replace_document` path), keeping the window handle; remaining paths open new windows. Cmd/Ctrl+N or Cmd/Ctrl+V with clipboard content fills it the same way.
+- `EmptyView` is the fourth root view beside `DocumentView`, `ImageView`, and `PdfView`. A launch with no paths and no drafts opens one. Centered under the OpenIt title row: the 80 px app mark, an outline button labeled `Select a file` that dispatches `OpenFile`, and the muted line `Drop a file here, or paste text, an image or a file.` There is no status bar or dirty marker.
+- The first path fills this window through `Window::replace_root`, keeping the window handle. Remaining paths open new windows. Cmd/Ctrl+N or Cmd/Ctrl+V fills it from the clipboard. An unusable clipboard shows `Nothing to open on the clipboard` for three seconds. Cmd/Ctrl+P opens [Go to File](nearby-files.md) at the home folder.
 - `on_reopen` (behind the seam) with zero windows opens an empty window; with windows open it does nothing. Close Window closes it; it never writes a draft.
 - After: 2
 - Done when:
@@ -78,7 +79,7 @@ Stop and report: `interprocess` failing `cargo deny` or not building on one of t
 ### 4. Drop on a window
 
 - Every root view, the empty one included, accepts `on_drop::<ExternalPaths>`. Dropped paths become one open request under the routing rule: an empty window is filled by the first path; a document window is never replaced, each path opens a new window.
-- While external paths are dragged over a window, a thin accent ring inside the window edge and nothing else; the empty window additionally brightens its mark and text. The ring goes away on leave and on drop.
+- Dragging external paths over a window shows a 2 px focus ring inside its edge. The empty window also brightens its mark and text. The ring goes away on leave and on drop.
 - After: 3
 - Done when:
   - GPUI test: two paths dropped on a document window open two new windows and leave the original untouched; dropped on an empty window they fill it and open one more.
@@ -92,7 +93,7 @@ Stop and report: `interprocess` failing `cargo deny` or not building on one of t
 - Done when:
   - GPUI test: the seam receives `file:///tmp/a%20b.md` and an `https://` URL; one open request with `/tmp/a b.md` results, the other is logged.
   - Core test: every extension the app declares resolves through `detect` to a non-Unsupported kind, and every Markdown, text, image, SVG, and PDF extension in `kind.rs` appears in the declared list.
-  - Manual on macOS: `open -a OpenIt README.md` reaches a running instance; a `.md` dropped on the Dock icon opens; `open -a OpenIt paper.pdf` hands off and quits.
+  - Manual on macOS: `open -a OpenIt README.md` reaches a running instance; a `.md` dropped on the Dock icon opens; `open -a OpenIt paper.pdf` opens the PDF reader.
 
 ### 6. Command installation
 
@@ -131,4 +132,5 @@ Stop and report: `interprocess` failing `cargo deny` or not building on one of t
 | 2026-09-11 | 6 | Updated | Windows PATH uses nsis `preinstall-section` with matching install and uninstall sections. |
 | 2026-09-11 | 6 | Shipped | NSIS preinstall-section writes the cmd shims and HKCU Environment Path. |
 | 2026-09-11 | 7 | Shipped | Architecture spec and README updated: Command line and Empty window point here, the binary is the command, and AppImage commands are symlinked by hand. |
-| 2026-09-15 | 3 | Updated | Empty-window line is "or drag and drop a file, or paste"; Cmd/Ctrl+V fills the window the same way as Cmd/Ctrl+N. |
+| 2026-09-15 | 3 | Updated | Cmd/Ctrl+V fills the empty window the same way as Cmd/Ctrl+N. |
+| 2027-01-01 | 2, 3, 4 | Updated | Open Recent, remembered window size, file-specific errors, drop and paste guidance, Go to File from home, and a 2 px drop ring. |

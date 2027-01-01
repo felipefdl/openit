@@ -25,7 +25,7 @@ Rust on GPUI. Native on macOS, Windows, and Linux.
 
 ## Config files
 
-Text and code open in the editor: syntax highlighting, find and replace, go to line, multicursor. JSON, JSONC, and JSON5 get schema errors inline, without a language server. Those errors do not block save.
+Text and code open in the editor: syntax highlighting, find and replace, go to line, multicursor. JSON, JSONC, and JSON5 get schema completions and inline errors without a language server. F8 jumps to the next problem. Errors do not block save.
 
 ![A JSON config in the editor, dark theme, with a schema error shown inline](assets/screenshots/json-schema-errors.png)
 
@@ -33,15 +33,15 @@ Save is explicit. Autosave is opt-in. Quit asks Save, Discard, or Cancel. A cras
 
 ## Markdown
 
-Markdown opens in preview, rendered as soon as the window is. When a heading or a link is wrong, switch to the editor in the same window and fix it. Reading position and editor state survive the switch.
+Markdown starts in preview. Cmd/Ctrl+Shift+E switches between reading and editing without losing your place or undo history. OpenIt remembers which mode you chose. Jump to a heading with Cmd/Ctrl+Shift+O, follow a local link, or check off a task right in preview.
 
-Remote images and schemas stay off until you allow the domain.
+Remote images and schemas need permission unless they're cached or their domain is on the editable allowlist.
 
 ## Also opens
 
-PDFs scroll, zoom, and search. Select and copy the text on the page. One click writes a Markdown version next to the file, figures included.
+Search a PDF, jump through its outline, select and copy text. Reopen it at the same page and zoom. Convert to Markdown writes a file next to the PDF, figures included, without replacing an existing copy.
 
-Images rotate, flip, and export. SVG too.
+Use Left and Right to browse images that fit the window. Rotate or flip, then save with Cmd/Ctrl+S. Export a copy in another size or format with Cmd/Ctrl+Shift+S, even from SVG.
 
 <p>
   <img src="assets/screenshots/pdf.png" width="49%" alt="A PDF open in the viewer, dark theme">
@@ -64,7 +64,7 @@ The AppImage does not ship `openit` or `oi`. Symlink those by hand.
 
 ## Build
 
-Requires Rust 1.100 or newer and [`just`](https://github.com/casey/just).
+Requires Rust 1.101 or newer and [`just`](https://github.com/casey/just).
 
 ```sh
 just check

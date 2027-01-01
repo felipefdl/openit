@@ -69,6 +69,16 @@ pub struct DocumentImage {
   pub render: Arc<RenderImage>,
   /// Whether the source carries transparency, which picks the default background.
   pub has_alpha: bool,
+  /// Whether Export can offer to carry over the source color profile.
+  pub has_icc: bool,
+  /// Why a transformed copy needs Export rather than replacing the original.
+  pub save_restriction: Option<Arc<str>>,
+}
+
+pub(crate) fn save_restriction(bytes: &[u8], format: openit_core::document::ImageFormat) -> Option<Arc<str>> {
+  openit_core::raster::check_save_in_place(bytes, format)
+    .err()
+    .map(|error| error.to_string().into())
 }
 
 /// Pack frames GPUI can paint. The buffers must already be BGRA.
@@ -82,7 +92,7 @@ pub fn decode_document(
   format: openit_core::document::ImageFormat,
   transform: Transform,
 ) -> Result<DocumentImage, String> {
-  let (frames, has_alpha) =
+  let openit_core::raster::DecodedFrames { frames, has_alpha, has_icc } =
     openit_core::raster::decode_frames(bytes, format, MAX_ANIMATION_PIXELS).map_err(|e| e.to_string())?;
   let mut prepared = Vec::with_capacity(frames.len());
   for frame in frames {
@@ -97,6 +107,8 @@ pub fn decode_document(
   Ok(DocumentImage {
     render: to_render_image(prepared),
     has_alpha,
+    has_icc,
+    save_restriction: save_restriction(bytes, format),
   })
 }
 
@@ -126,6 +138,8 @@ pub fn apply_transform(image: &DocumentImage, transform: Transform) -> DocumentI
   DocumentImage {
     render: to_render_image(frames),
     has_alpha: image.has_alpha,
+    has_icc: image.has_icc,
+    save_restriction: image.save_restriction.clone(),
   }
 }
 

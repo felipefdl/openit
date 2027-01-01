@@ -1,15 +1,16 @@
 //! Opening a document in its own window, and replacing the document in one.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use futures::FutureExt as _;
 use futures::future::Shared;
 use gpui_kit::component::TitleBar;
+use gpui_kit::prelude::InteractiveElement as _;
 use gpui_kit::{
-  AnyWindowHandle, App, AppContext, Bounds, Entity, Global, Pixels, Render, SharedString, Task, TitlebarOptions,
-  Window, WindowBounds, WindowOptions, point, px, size,
+  AnyWindowHandle, App, AppContext, Bounds, Entity, Global, Pixels, Render, SharedString, Subscription, Task,
+  TitlebarOptions, Window, WindowBounds, WindowId, WindowOptions, point, px, size,
 };
 use openit_core::document::{load_image, load_pdf, load_text};
 use openit_core::kind::{DocumentKind, detect, sniff_text};
@@ -18,11 +19,30 @@ use openit_core::session::SessionId;
 
 use crate::document_view::DocumentView;
 use crate::empty_view::EmptyView;
+use crate::handoff::OpenOrigin;
 use crate::image_view::ImageView;
 use crate::pdf_view::PdfView;
 use crate::session::Recovery;
 
-fn path_identity(path: PathBuf) -> PathBuf {
+/// How long a status bar keeps a confirmation.
+pub(crate) const SAVED_NOTICE: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const SAVE_PANEL_OPEN: &str = "The save panel for this document is already open.";
+
+/// Root of each window. These actions must run in the window that received
+/// the key, even when the platform's active-window list is stale.
+pub(crate) fn window_frame() -> gpui_kit::Div {
+  use crate::actions::{FocusNext, FocusPrevious, MinimizeWindow, ToggleFullScreen, ZoomWindow};
+
+  gpui_kit::div()
+    .on_action(crate::title_bar::open_menu)
+    .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
+    .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
+    .on_action(|_: &MinimizeWindow, window, _| window.minimize_window())
+    .on_action(|_: &ZoomWindow, window, _| window.zoom_window())
+    .on_action(|_: &ToggleFullScreen, window, _| window.toggle_fullscreen())
+}
+
+pub(crate) fn path_identity(path: PathBuf) -> PathBuf {
   let absolute = std::path::absolute(&path).unwrap_or(path);
   if absolute.exists() {
     fs::canonicalize(&absolute).unwrap_or(absolute)
@@ -31,11 +51,152 @@ fn path_identity(path: PathBuf) -> PathBuf {
   }
 }
 
+/// Run a panel after the dispatching window is free. App menus are also
+/// usable on macOS when the last document has closed.
+pub(crate) fn with_window(cx: &App, show: impl FnOnce(&mut Window, &mut App) + 'static) {
+  let current = cx.active_window().or_else(|| cx.windows().into_iter().next());
+  in_window(current, cx, show);
+}
+
+fn in_window(current: Option<AnyWindowHandle>, cx: &App, show: impl FnOnce(&mut Window, &mut App) + 'static) {
+  cx.spawn(async move |cx| {
+    let handle = match current.filter(|handle| cx.update(|cx| cx.windows().contains(handle))) {
+      Some(handle) => Some(handle),
+      None => cx.update(open_empty_window).await,
+    };
+    if let Some(handle) = handle
+      && let Err(error) = handle.update(cx, |_, window, cx| show(window, cx))
+    {
+      tracing::error!(%error, "could not show the panel");
+    }
+  })
+  .detach();
+}
+
+pub(crate) fn show_error(message: String, detail: String, cx: &App) {
+  show_error_in(cx.active_window(), message, detail, cx);
+}
+
+pub(crate) fn show_error_in(requester: Option<AnyWindowHandle>, message: String, detail: String, cx: &App) {
+  in_window(requester, cx, move |window, cx| {
+    window.activate_window();
+    let answer = window.prompt(gpui_kit::PromptLevel::Warning, &message, Some(&detail), &["Close"], cx);
+    cx.spawn(async move |_| {
+      if let Err(error) = answer.await {
+        tracing::debug!(%error, "error panel closed");
+      }
+    })
+    .detach();
+  });
+}
+
+pub(crate) fn open_recent(path: PathBuf, cx: &App) {
+  cx.spawn(async move |cx| {
+    let (path, result) = cx
+      .background_spawn(async move {
+        let result = fs::metadata(&path);
+        (path, result)
+      })
+      .await;
+    cx.update(|cx| match result {
+      Ok(_) => apply_open_request(vec![path], cx),
+      Err(error) => {
+        if error.kind() == std::io::ErrorKind::NotFound {
+          crate::app_state::forget_recent(&path, cx);
+        }
+        show_error(format!("Cannot open {}", path.display()), error.to_string(), cx);
+      },
+    });
+  })
+  .detach();
+}
+
+/// Window state survives replacing the root, but never owns a document view.
+#[derive(Default)]
+struct Windows {
+  resize: HashMap<WindowId, Entity<Subscription>>,
+  documents: HashMap<WindowId, (PathBuf, bool)>,
+  opening: Vec<Bounds<Pixels>>,
+}
+
+impl Global for Windows {}
+
+pub(crate) fn closed(id: WindowId, cx: &mut App) {
+  crate::title_bar::closed(id, cx);
+  let windows = cx.default_global::<Windows>();
+  windows.resize.remove(&id);
+  if windows.documents.remove(&id).is_some() {
+    refresh_titles(cx);
+  }
+}
+
+pub(crate) fn reported_path<'a>(window: &Window, cx: &'a App) -> Option<&'a Path> {
+  let windows = cx.try_global::<Windows>()?;
+  windows
+    .documents
+    .get(&window.window_handle().window_id())
+    .map(|(path, _)| path.as_path())
+}
+
+fn refresh_titles(cx: &mut App) {
+  let windows = cx.global::<Windows>();
+  let titles = cx
+    .windows()
+    .into_iter()
+    .filter_map(|handle| {
+      let (path, dirty) = windows.documents.get(&handle.window_id())?;
+      let paths = windows.documents.values().map(|(path, _)| path.as_path());
+      let title = marked_title(crate::menus::file_label(path, paths), *dirty);
+      Some((handle, title))
+    })
+    .collect::<Vec<_>>();
+  for (handle, title) in titles {
+    let _ = handle.update(cx, |_, window, _| window.set_window_title(&title));
+  }
+}
+
+fn marked_title(mut title: String, dirty: bool) -> String {
+  if dirty && !cfg!(target_os = "macos") {
+    title.push_str(" *");
+  }
+  title
+}
+
 fn document_title(path: Option<&Path>) -> SharedString {
   path
     .and_then(Path::file_name)
     .map_or_default(|name| name.to_string_lossy().into_owned())
     .into()
+}
+
+/// Tell the system which file a window shows and whether it holds unsaved
+/// work: the window list's title, the file behind it, and the dot in the macOS
+/// close button. Views call this when either changes, not on every frame.
+pub(crate) fn report_document(path: Option<&Path>, dirty: bool, window: &mut Window, cx: &mut App) {
+  let id = window.window_handle().window_id();
+  let documents = &mut cx.default_global::<Windows>().documents;
+  let (title, changed) = if let Some(path) = path {
+    let changed = match documents.get_mut(&id) {
+      Some((old_path, old_dirty)) if old_path == path => {
+        *old_dirty = dirty;
+        false
+      },
+      _ => {
+        documents.insert(id, (path.to_path_buf(), dirty));
+        true
+      },
+    };
+    let paths = documents.values().map(|(path, _)| path.as_path());
+    (crate::menus::file_label(path, paths), changed)
+  } else {
+    ("Untitled".to_owned(), documents.remove(&id).is_some())
+  };
+  if changed {
+    cx.defer(refresh_titles);
+  }
+  window.set_window_title(&marked_title(title, dirty));
+  window.set_document_path(path);
+  window.set_window_edited(dirty);
 }
 
 /// How far each new window sits from the frontmost one, in both axes.
@@ -51,11 +212,17 @@ fn cascaded_bounds(
 ) -> Bounds<Pixels> {
   let step = px(CASCADE_STEP);
   let stepped = point(frontmost.origin.x + step, frontmost.origin.y + step);
-  let fits = stepped.x + window_size.width <= display.right() && stepped.y + window_size.height <= display.bottom();
+  let fits = stepped.x >= display.origin.x
+    && stepped.y >= display.origin.y
+    && stepped.x + window_size.width <= display.right()
+    && stepped.y + window_size.height <= display.bottom();
   let origin = if fits {
     stepped
   } else {
-    point(display.origin.x + step, display.origin.y + step)
+    point(
+      (display.origin.x + step).min(display.right() - window_size.width),
+      (display.origin.y + step).min(display.bottom() - window_size.height),
+    )
   };
   Bounds { origin, size: window_size }
 }
@@ -65,30 +232,81 @@ fn frontmost_bounds(cx: &mut App) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
   let handle = cx
     .window_stack()
     .and_then(|stack| stack.into_iter().next())
-    .or_else(|| cx.active_window())?;
+    .or_else(|| cx.active_window())
+    .or_else(|| cx.windows().into_iter().last())?;
   handle
     .update(cx, |_, window, cx| {
       let display = window.display(cx)?;
-      Some((window.bounds(), display.bounds()))
+      Some((window.bounds(), display.visible_bounds()))
     })
     .ok()
     .flatten()
 }
 
+/// Pending opens have not joined the platform's window stack yet. Reserve
+/// their positions too, including when a cascade wraps to an occupied spot.
+fn next_bounds(cx: &mut App) -> Bounds<Pixels> {
+  let front = frontmost_bounds(cx);
+  let display = front
+    .map(|(_, display)| display)
+    .or_else(|| cx.active_display().or_else(|| cx.primary_display()).map(|d| d.visible_bounds()));
+  let saved = crate::app_state::window_size(cx);
+  let desired = saved.map_or_else(
+    || size(px(960.), px(720.)),
+    |s| size(px(s.width.max(480.)), px(s.height.max(320.))),
+  );
+  let Some(display) = display else {
+    return Bounds::centered(None, desired, cx);
+  };
+  let size = desired.min(&display.size);
+  let mut occupied = cx
+    .windows()
+    .into_iter()
+    .filter_map(|handle| handle.update(cx, |_, window, _| window.bounds()).ok())
+    .collect::<Vec<_>>();
+  let pending = &cx.default_global::<Windows>().opening;
+  occupied.extend_from_slice(pending);
+  let last = pending.last().copied().or_else(|| front.map(|(bounds, _)| bounds));
+  let mut next = last.map_or_else(
+    || {
+      Bounds::new(
+        point(display.center().x - size.width / 2., display.center().y - size.height / 2.),
+        size,
+      )
+    },
+    |bounds| cascaded_bounds(bounds, display, size),
+  );
+  for _ in 0..occupied.len() {
+    if !occupied.contains(&next) {
+      return next;
+    }
+    next = cascaded_bounds(next, display, size);
+  }
+  // A filled diagonal: try the top edge. Leave at least half of the
+  // display for the document even when many windows open together.
+  let count = u16::try_from(occupied.len()).unwrap_or(u16::MAX).max(1);
+  let step = px(CASCADE_STEP).min(display.size.width / (2. * f32::from(count)));
+  for index in 0..=count {
+    if !occupied.contains(&next) {
+      break;
+    }
+    let offset = step * f32::from(index);
+    next.origin = point(display.origin.x + offset, display.origin.y);
+    next.size.width = size.width.min(display.size.width - offset);
+  }
+  next
+}
+
 /// The document view draws the title bar (title, mode toggle, theme) beside the traffic lights.
 fn document_window_options(title: SharedString, cx: &mut App) -> WindowOptions {
-  let window_size = size(px(960.), px(720.));
-  let bounds = frontmost_bounds(cx).map_or_else(
-    || Bounds::centered(None, window_size, cx),
-    |(frontmost, display)| cascaded_bounds(frontmost, display, window_size),
-  );
+  let bounds = next_bounds(cx);
   WindowOptions {
     titlebar: Some(TitlebarOptions {
       title: Some(title),
       ..TitleBar::title_bar_options()
     }),
     window_bounds: Some(WindowBounds::Windowed(bounds)),
-    window_min_size: Some(size(px(480.), px(320.))),
+    window_min_size: Some(size(px(480.), px(320.)).min(&bounds.size)),
     ..TitleBar::window_options()
   }
 }
@@ -120,7 +338,45 @@ fn open_document_root<V: Render>(
   cx: &mut App,
 ) -> Task<Option<AnyWindowHandle>> {
   let options = document_window_options(title, cx);
-  open_root_window(options, build, cx)
+  let bounds = options.window_bounds.unwrap_or_default().get_bounds();
+  cx.default_global::<Windows>().opening.push(bounds);
+  let opening = open_root_window(
+    options,
+    move |window, cx| {
+      let id = window.window_handle().window_id();
+      let mut previous = window.window_bounds().get_bounds().size;
+      let observer = cx.new(|cx| {
+        cx.observe_window_bounds(window, move |_, window, cx| {
+          let current = window.window_bounds().get_bounds().size;
+          if current != previous {
+            previous = current;
+            crate::app_state::set_window_size(
+              openit_core::app_state::WindowSize {
+                width: current.width.into(),
+                height: current.height.into(),
+              },
+              cx,
+            );
+          }
+        })
+      });
+      cx.default_global::<Windows>().resize.insert(id, observer);
+      build(window, cx)
+    },
+    cx,
+  );
+  cx.spawn(async move |cx| {
+    let opened = opening.await;
+    cx.update(|cx| {
+      cx.default_global::<Windows>().opening.retain(|pending| *pending != bounds);
+      if let Some(handle) = opened
+        && let Ok(Some(path)) = handle.update(cx, |_, window, cx| document_path(window, cx))
+      {
+        crate::app_state::record_recent(&path, cx);
+      }
+    });
+    opened
+  })
 }
 
 /// Read `path` and open it in a new window. A file no reader accepts goes to
@@ -131,31 +387,41 @@ fn open_document_root<V: Render>(
 )]
 pub fn open_document_window(path: PathBuf, cx: &mut App) {
   let path = path_identity(path);
+  if !focus_open_document(&path, None, cx) {
+    open_document_window_at(path, None, OpenOrigin::User, cx);
+  }
+}
+
+fn open_document_window_at(path: PathBuf, fragment: Option<String>, origin: OpenOrigin, cx: &mut App) {
   crate::handoff::started(cx);
   if detect(&path).is_image() {
-    open_image_window(path, cx);
+    open_image_window(path, origin, cx);
     return;
   }
   if detect(&path).is_pdf() {
-    open_pdf_window(path, cx);
+    open_pdf_window(path, origin, cx);
     return;
   }
   let load_path = path.clone();
+  let requester = cx.active_window();
   cx.spawn(async move |cx| {
     let result = cx.background_spawn(async move { load_text(&load_path) }).await;
     match result {
       Ok(loaded) => {
         cx.update(|cx| {
+          if focus_open_document(&path, fragment.as_deref(), cx) {
+            return Task::ready(None);
+          }
           open_document_root(
             document_title(Some(&path)),
-            move |window, cx| cx.new(|cx| DocumentView::open(path, loaded, SessionId::new(), window, cx)),
+            move |window, cx| cx.new(|cx| DocumentView::open_at(path, loaded, fragment, window, cx)),
             cx,
           )
         })
         .await;
         cx.update(crate::handoff::settled);
       },
-      Err(error) => cx.update(|cx| crate::handoff::failed(&path, &error, cx)),
+      Err(error) => cx.update(|cx| origin.failed(&path, &error, requester, cx)),
     }
   })
   .detach();
@@ -178,12 +444,7 @@ pub fn replace_document(path: PathBuf, window: &mut Window, cx: &mut App) {
   .detach();
 }
 fn replace_document_inner(path: PathBuf, handle: AnyWindowHandle, cx: &mut App) {
-  let current_path = handle.update(cx, |_, window, cx| document_path(window, cx)).ok().flatten();
-  if current_path.as_deref() == Some(path.as_path()) {
-    return;
-  }
-  if let Some(other) = window_holding_path(cx, &path, Some(handle)) {
-    let _ = other.update(cx, |_, window, _| window.activate_window());
+  if focus_open_document(&path, None, cx) {
     return;
   }
   let _ = handle.update(cx, |_, window, cx| confirm_leave_root(path, window, cx));
@@ -205,21 +466,36 @@ fn nonempty_path(path: PathBuf) -> Option<PathBuf> {
   (!path.as_os_str().is_empty()).then_some(path)
 }
 
-fn window_holding_path(cx: &mut App, path: &Path, except: Option<AnyWindowHandle>) -> Option<AnyWindowHandle> {
+/// Activate the owner of a canonical path, including either surface of a PDF window.
+pub(crate) fn focus_open_document(path: &Path, fragment: Option<&str>, cx: &mut App) -> bool {
   for handle in cx.windows() {
-    if let Some(skip) = except
-      && handle.window_id() == skip.window_id()
-    {
-      continue;
-    }
-    let matches = handle
-      .update(cx, |_, window, cx| document_path(window, cx).as_deref() == Some(path))
-      .unwrap_or(false);
-    if matches {
-      return Some(handle);
+    let activated = handle.update(cx, |_, window, cx| {
+      let mut document = window.root::<DocumentView>().flatten();
+      if let Some(pdf) = window.root::<PdfView>().flatten() {
+        let embedded = pdf.read(cx).markdown().cloned();
+        if let Some(markdown) = embedded.filter(|doc| path_identity(doc.read(cx).path().to_owned()) == path) {
+          pdf.update(cx, |view, cx| view.focus_markdown(&markdown, window, cx));
+          document = Some(markdown);
+        } else if document_path(window, cx).as_deref() == Some(path) {
+          pdf.update(cx, |view, cx| view.show_pdf(&crate::actions::PdfPages, window, cx));
+        } else {
+          return false;
+        }
+      } else if document_path(window, cx).as_deref() != Some(path) {
+        return false;
+      }
+      window.activate_window();
+      if let Some((fragment, document)) = fragment.zip(document) {
+        document.update(cx, |view, cx| view.go_to_fragment(fragment.to_owned(), window, cx));
+      }
+      true
+    });
+    if matches!(activated, Ok(true)) {
+      crate::app_state::record_recent(path, cx);
+      return true;
     }
   }
-  None
+  false
 }
 
 /// Activate the application and open each path, or focus the window that already holds it.
@@ -256,30 +532,25 @@ fn apply_open_request_inner(paths: Vec<PathBuf>, cx: &mut App) -> Option<Task<Op
   }
   let mut paths = paths.into_iter();
   if let Some(first) = paths.next() {
-    open_or_fill(first, cx);
+    open_document_at(first, None, OpenOrigin::User, cx);
   }
   for path in paths {
-    let path = path_identity(path);
-    if let Some(handle) = window_holding_path(cx, &path, None) {
-      let _ = handle.update(cx, |_, window, _| window.activate_window());
-      continue;
-    }
     open_document_window(path, cx);
   }
   None
 }
 
-fn open_or_fill(path: PathBuf, cx: &mut App) {
+/// Open a clicked file link through the same route as File > Open.
+pub(crate) fn open_document_at(path: PathBuf, fragment: Option<String>, origin: OpenOrigin, cx: &mut App) {
   let path = path_identity(path);
-  if let Some(handle) = window_holding_path(cx, &path, None) {
-    let _ = handle.update(cx, |_, window, _| window.activate_window());
+  if focus_open_document(&path, fragment.as_deref(), cx) {
     return;
   }
   if let Some(empty) = empty_window(cx) {
-    let _ = empty.update(cx, |_, window, cx| confirm_leave_root(path, window, cx));
+    load_and_replace(path, fragment, origin, empty, cx);
     return;
   }
-  open_document_window(path, cx);
+  open_document_window_at(path, fragment, origin, cx);
 }
 
 fn empty_window(cx: &mut App) -> Option<AnyWindowHandle> {
@@ -348,45 +619,48 @@ pub fn on_reopen(cx: &mut App) {
 fn confirm_leave_root(path: PathBuf, window: &mut Window, cx: &mut App) {
   let replace_path = path.clone();
   let on_ready = move |window: &mut Window, cx: &mut App| {
-    load_and_replace(replace_path, window.window_handle(), cx);
+    load_and_replace(replace_path, None, OpenOrigin::User, window.window_handle(), cx);
   };
   if let Some(view) = window.root::<DocumentView>().flatten() {
     view.update(cx, |view, cx| view.confirm_leave(window, cx, on_ready));
     return;
   }
-  if let Some(view) = window.root::<ImageView>().flatten() {
-    view.update(cx, |view, cx| view.confirm_leave(window, cx, on_ready));
-    return;
-  }
   if let Some(view) = window.root::<PdfView>().flatten() {
     view.update(cx, |view, cx| view.confirm_leave(window, cx, on_ready));
     return;
   }
-  load_and_replace(path, window.window_handle(), cx);
+  load_and_replace(path, None, OpenOrigin::User, window.window_handle(), cx);
 }
 
-fn end_outgoing_session(window: &Window, cx: &mut App) {
+/// An image can be turned while the new file is loading. Ask about edits
+/// only once its replacement is ready, without another asynchronous gap.
+fn finish_replacement(window: &mut Window, cx: &mut App, replace: impl FnOnce(&mut Window, &mut App) + 'static) {
+  if let Some(view) = window.root::<ImageView>().flatten() {
+    view.update(cx, |view, cx| view.confirm_leave(window, cx, replace));
+    return;
+  }
   if let Some(view) = window.root::<DocumentView>().flatten() {
     view.update(cx, |view, cx| view.end_session_without_draft(cx));
-    return;
-  }
-  if let Some(view) = window.root::<ImageView>().flatten() {
-    view.update(cx, |view, cx| view.end_session_without_draft(cx));
-    return;
-  }
-  if let Some(view) = window.root::<PdfView>().flatten() {
+  } else if let Some(view) = window.root::<PdfView>().flatten() {
     view.update(cx, |view, cx| view.end_session_without_draft(cx));
   }
+  replace(window, cx);
 }
 
-fn load_and_replace(path: PathBuf, handle: AnyWindowHandle, cx: &mut App) {
+fn load_and_replace(
+  path: PathBuf,
+  fragment: Option<String>,
+  origin: OpenOrigin,
+  handle: AnyWindowHandle,
+  cx: &mut App,
+) {
   crate::handoff::started(cx);
   if detect(&path).is_image() {
-    replace_with_image(path, handle, cx);
+    replace_with_image(path, origin, handle, cx);
     return;
   }
   if detect(&path).is_pdf() {
-    replace_with_pdf(path, handle, cx);
+    replace_with_pdf(path, origin, handle, cx);
     return;
   }
   let load_path = path.clone();
@@ -394,17 +668,21 @@ fn load_and_replace(path: PathBuf, handle: AnyWindowHandle, cx: &mut App) {
     let result = cx.background_spawn(async move { load_text(&load_path) }).await;
     let update_result = cx.update(|cx| match result {
       Ok(loaded) => {
-        let title = document_title(Some(&path));
+        if focus_open_document(&path, fragment.as_deref(), cx) {
+          crate::handoff::settled(cx);
+          return Ok(());
+        }
         let opened = cx.update_window(handle, |_, window, cx| {
-          end_outgoing_session(window, cx);
-          window.replace_root(cx, |window, cx| DocumentView::open(path, loaded, SessionId::new(), window, cx));
-          window.set_window_title(&title);
+          finish_replacement(window, cx, move |window, cx| {
+            crate::app_state::record_recent(&path, cx);
+            window.replace_root(cx, |window, cx| DocumentView::open_at(path, loaded, fragment, window, cx));
+          });
         });
         crate::handoff::settled(cx);
         opened
       },
       Err(error) => {
-        crate::handoff::failed(&path, &error, cx);
+        origin.failed(&path, &error, Some(handle), cx);
         Ok(())
       },
     });
@@ -415,7 +693,7 @@ fn load_and_replace(path: PathBuf, handle: AnyWindowHandle, cx: &mut App) {
   .detach();
 }
 
-fn replace_with_image(path: PathBuf, handle: AnyWindowHandle, cx: &App) {
+fn replace_with_image(path: PathBuf, origin: OpenOrigin, handle: AnyWindowHandle, cx: &App) {
   let load_path = path.clone();
   cx.spawn(async move |cx| {
     let result = cx
@@ -427,19 +705,14 @@ fn replace_with_image(path: PathBuf, handle: AnyWindowHandle, cx: &App) {
       .await;
     let update_result = cx.update(|cx| match result {
       Ok((loaded, decoded)) => {
-        let title = document_title(Some(&path));
         let opened = cx.update_window(handle, |_, window, cx| {
-          end_outgoing_session(window, cx);
-          window.replace_root(cx, |window, cx| {
-            ImageView::open(path, loaded, decoded, SessionId::new(), window, cx)
-          });
-          window.set_window_title(&title);
+          install_image(path, loaded, decoded, window, cx);
         });
         crate::handoff::settled(cx);
         opened
       },
       Err(error) => {
-        crate::handoff::failed(&path, &error, cx);
+        origin.failed(&path, &error, Some(handle), cx);
         Ok(())
       },
     });
@@ -450,23 +723,54 @@ fn replace_with_image(path: PathBuf, handle: AnyWindowHandle, cx: &App) {
   .detach();
 }
 
-fn replace_with_pdf(path: PathBuf, handle: AnyWindowHandle, cx: &App) {
+fn install_image(
+  path: PathBuf,
+  loaded: openit_core::document::LoadedImage,
+  decoded: Option<Result<crate::image_decode::DocumentImage, String>>,
+  window: &mut Window,
+  cx: &mut App,
+) {
+  finish_replacement(window, cx, move |window, cx| {
+    crate::app_state::record_recent(&path, cx);
+    window.replace_root(cx, |window, cx| {
+      ImageView::open(path, loaded, decoded, SessionId::new(), window, cx)
+    });
+  });
+}
+
+/// Arrow navigation has already decoded a usable candidate. Keep the same
+/// single-document rule as Go to File, without reading the image twice.
+pub(crate) fn show_adjacent_image(
+  path: PathBuf,
+  loaded: openit_core::document::LoadedImage,
+  decoded: crate::image_decode::DocumentImage,
+  handle: AnyWindowHandle,
+  cx: &mut App,
+) {
+  let path = path_identity(path);
+  if focus_open_document(&path, None, cx) {
+    return;
+  }
+  let _ = handle.update(cx, |_, window, cx| install_image(path, loaded, Some(Ok(decoded)), window, cx));
+}
+
+fn replace_with_pdf(path: PathBuf, origin: OpenOrigin, handle: AnyWindowHandle, cx: &App) {
   let load_path = path.clone();
   cx.spawn(async move |cx| {
     let result = cx.background_spawn(async move { load_pdf(&load_path) }).await;
     let update_result = cx.update(|cx| match result {
       Ok(loaded) => {
-        let title = document_title(Some(&path));
         let opened = cx.update_window(handle, |_, window, cx| {
-          end_outgoing_session(window, cx);
-          window.replace_root(cx, |window, cx| PdfView::open(path, loaded, window, cx));
-          window.set_window_title(&title);
+          finish_replacement(window, cx, move |window, cx| {
+            crate::app_state::record_recent(&path, cx);
+            window.replace_root(cx, |window, cx| PdfView::open(path, loaded, window, cx));
+          });
         });
         crate::handoff::settled(cx);
         opened
       },
       Err(error) => {
-        crate::handoff::failed(&path, &error, cx);
+        origin.failed(&path, &error, Some(handle), cx);
         Ok(())
       },
     });
@@ -482,7 +786,8 @@ fn replace_with_pdf(path: PathBuf, handle: AnyWindowHandle, cx: &App) {
   clippy::needless_pass_by_ref_mut,
   reason = "GPUI schedules work from a mutable application callback"
 )]
-fn open_image_window(path: PathBuf, cx: &mut App) {
+fn open_image_window(path: PathBuf, origin: OpenOrigin, cx: &mut App) {
+  let requester = cx.active_window();
   let load_path = path.clone();
   cx.spawn(async move |cx| {
     let result = cx
@@ -505,7 +810,7 @@ fn open_image_window(path: PathBuf, cx: &mut App) {
         .await;
         cx.update(crate::handoff::settled);
       },
-      Err(error) => cx.update(|cx| crate::handoff::failed(&path, &error, cx)),
+      Err(error) => cx.update(|cx| origin.failed(&path, &error, requester, cx)),
     }
   })
   .detach();
@@ -517,7 +822,8 @@ fn open_image_window(path: PathBuf, cx: &mut App) {
   clippy::needless_pass_by_ref_mut,
   reason = "GPUI schedules work from a mutable application callback"
 )]
-fn open_pdf_window(path: PathBuf, cx: &mut App) {
+fn open_pdf_window(path: PathBuf, origin: OpenOrigin, cx: &mut App) {
+  let requester = cx.active_window();
   let load_path = path.clone();
   cx.spawn(async move |cx| {
     let result = cx.background_spawn(async move { load_pdf(&load_path) }).await;
@@ -533,7 +839,7 @@ fn open_pdf_window(path: PathBuf, cx: &mut App) {
         .await;
         cx.update(crate::handoff::settled);
       },
-      Err(error) => cx.update(|cx| crate::handoff::failed(&path, &error, cx)),
+      Err(error) => cx.update(|cx| origin.failed(&path, &error, requester, cx)),
     }
   })
   .detach();
@@ -541,7 +847,7 @@ fn open_pdf_window(path: PathBuf, cx: &mut App) {
 
 /// Decode an image document so the window's first frame shows the image, or
 /// the reason it cannot.
-fn decode_for(
+pub(crate) fn decode_for(
   loaded: &openit_core::document::LoadedImage,
   base_dir: Option<&Path>,
 ) -> Result<crate::image_decode::DocumentImage, String> {
@@ -559,6 +865,7 @@ fn decode_for(
   reason = "GPUI schedules work from a mutable application callback"
 )]
 pub fn open_clipboard_image_window(image: gpui_kit::Image, cx: &mut App) {
+  let requester = cx.active_window();
   cx.spawn(async move |cx| {
     let converted = cx
       .background_spawn(async move { openit_core::raster::to_png(&image.bytes) })
@@ -566,7 +873,7 @@ pub fn open_clipboard_image_window(image: gpui_kit::Image, cx: &mut App) {
     let (bytes, width, height) = match converted {
       Ok(converted) => converted,
       Err(error) => {
-        tracing::error!(%error, "the clipboard image could not be read");
+        cx.update(|cx| show_error_in(requester, "Cannot open the clipboard image".into(), error.to_string(), cx));
         return;
       },
     };
@@ -574,7 +881,6 @@ pub fn open_clipboard_image_window(image: gpui_kit::Image, cx: &mut App) {
       let replaced = cx.update(|cx| {
         cx.update_window(empty, |_, window, cx| {
           window.replace_root(cx, |window, cx| ImageView::from_clipboard(bytes, (width, height), window, cx));
-          window.set_window_title("Untitled");
         })
       });
       if let Err(error) = replaced {
@@ -602,7 +908,7 @@ fn open_draft(mut draft: Draft, cx: &mut App) -> Option<Task<Option<AnyWindowHan
   }
   let title = document_title(draft.path.as_deref());
   if let Some(empty) = empty_window(cx) {
-    let _ = empty.update(cx, |_, window, cx| restore_draft(draft, &title, window, cx));
+    let _ = empty.update(cx, |_, window, cx| restore_draft(draft, window, cx));
     return None;
   }
   if draft.image.is_none() {
@@ -630,7 +936,7 @@ fn open_draft(mut draft: Draft, cx: &mut App) -> Option<Task<Option<AnyWindowHan
   }
 }
 
-fn restore_draft(draft: Draft, title: &SharedString, window: &mut Window, cx: &mut App) {
+fn restore_draft(draft: Draft, window: &mut Window, cx: &mut App) {
   if draft.image.is_some() {
     let Some(store) = cx.global::<Recovery>().0.clone() else {
       tracing::error!("no recovery store; the image draft cannot be reopened");
@@ -638,16 +944,20 @@ fn restore_draft(draft: Draft, title: &SharedString, window: &mut Window, cx: &m
     };
     match store.read_blob(draft.session) {
       Ok(bytes) => {
+        if let Some(path) = draft.path.as_deref() {
+          crate::app_state::record_recent(path, cx);
+        }
         window.replace_root(cx, |window, cx| ImageView::restore(draft, bytes, window, cx));
-        window.set_window_title(title);
       },
       Err(error) => tracing::error!(%error, "image draft pixels could not be read"),
     }
     return;
   }
   let kind = draft.path.as_deref().map_or(DocumentKind::Text { language: None }, detect);
+  if let Some(path) = draft.path.as_deref() {
+    crate::app_state::record_recent(path, cx);
+  }
   window.replace_root(cx, |window, cx| DocumentView::restore(draft, kind, window, cx));
-  window.set_window_title(title);
 }
 
 /// Open untitled text, filling an empty window when one exists.
@@ -669,7 +979,6 @@ pub fn open_untitled_text(text: String, cx: &mut App) {
   if let Some(empty) = empty_window(cx) {
     let _ = empty.update(cx, |_, window, cx| {
       window.replace_root(cx, |window, cx| DocumentView::from_clipboard(draft, kind, window, cx));
-      window.set_window_title("Untitled");
     });
     return;
   }
@@ -794,6 +1103,213 @@ mod tests {
   }
 
   #[gpui_kit::test]
+  fn editing_uses_tab_for_indent_but_find_lets_focus_move(cx: &mut TestAppContext) {
+    init_app(cx);
+    cx.update(crate::bind_keys);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("source.rs");
+    fs::write(&path, "fn example() {}").unwrap();
+    cx.update(|cx| open_document_window(path, cx));
+    cx.run_until_parked();
+    let handle = cx.windows()[0];
+    let mut visual = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let focus = |cx: &mut gpui_kit::VisualTestContext| cx.update(|window, cx| window.focused(cx).unwrap());
+    let editor = focus(&mut visual);
+    visual.simulate_keystrokes("tab");
+    assert_eq!(focus(&mut visual), editor);
+    assert!(visual.update(|window, cx| window.root::<DocumentView>().flatten().unwrap().read(cx).is_dirty()));
+    visual.dispatch_action(crate::actions::Find);
+    visual.run_until_parked();
+    let field = focus(&mut visual);
+    assert_ne!(field, editor);
+    visual.simulate_keystrokes("tab");
+    assert_ne!(focus(&mut visual), field);
+    visual.simulate_keystrokes("shift-tab");
+    assert_eq!(focus(&mut visual), field);
+  }
+
+  #[gpui_kit::test]
+  fn space_and_enter_on_the_focused_markdown_title_open_go_to_file(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestWindowExt as _;
+    init_app(cx);
+    cx.update(crate::bind_keys);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("preview.md");
+    fs::write(&path, "# Heading\n\nLong paragraph.\n".repeat(200)).unwrap();
+    cx.update(|cx| open_document_window(path, cx));
+    cx.run_until_parked();
+    let mut visual = gpui_kit::VisualTestContext::from_window(cx.windows()[0], cx);
+    for key in ["space", "enter"] {
+      visual.simulate_keystrokes("tab");
+      visual.update(gpui_kit::test::TestWindowExt::render_frame);
+      let keystroke = gpui_kit::Keystroke::parse(key).unwrap();
+      visual.simulate_event(gpui_kit::KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+      });
+      visual.simulate_event(gpui_kit::KeyUpEvent { keystroke });
+      visual.run_until_parked();
+      visual.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.context_stack().iter().any(|context| context.contains("Dialog")), "{key}");
+      });
+      visual.simulate_keystrokes("escape");
+    }
+  }
+
+  #[gpui_kit::test]
+  fn settings_action_creates_a_complete_editable_file_and_never_replaces_it(cx: &mut TestAppContext) {
+    init_app(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config/settings.toml");
+    let active = Settings {
+      wrap_code: true,
+      text_scale: 125,
+      ..Settings::default()
+    };
+    cx.update(|cx| {
+      cx.set_global(crate::settings::SettingsStore::new(Some(path.clone())));
+      cx.set_global(crate::settings::AppSettings(active.clone()));
+      crate::attach_shell_actions(cx);
+      cx.dispatch_action(&crate::actions::OpenSettings);
+    });
+    cx.run_until_parked();
+    assert_eq!(Settings::load(&path).unwrap(), active);
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("ui = \"\"") && text.contains("code = \"\"") && text.contains("[schemas]"));
+    let handle = cx.windows()[0];
+    assert_eq!(
+      handle.update(cx, |_, window, cx| super::document_path(window, cx)).unwrap(),
+      Some(path.canonicalize().unwrap())
+    );
+    let broken = "[theme\n";
+    fs::write(&path, broken).unwrap();
+    cx.dispatch_action(handle, crate::actions::OpenSettings);
+    cx.run_until_parked();
+    assert_eq!(cx.windows(), vec![handle]);
+    assert_eq!(fs::read_to_string(path).unwrap(), broken);
+  }
+
+  #[gpui_kit::test]
+  fn about_only_opens_the_project_when_the_link_is_chosen(cx: &mut TestAppContext) {
+    init_app(cx);
+    cx.update(crate::attach_shell_actions);
+    open_empty(cx);
+    cx.dispatch_action(cx.windows()[0], crate::actions::About);
+    cx.run_until_parked();
+    assert!(cx.has_pending_prompt());
+    assert!(cx.opened_url().is_none());
+    cx.simulate_prompt_answer("Open Project Page");
+    cx.run_until_parked();
+    assert_eq!(cx.opened_url().as_deref(), Some(env!("CARGO_PKG_REPOSITORY")));
+  }
+
+  #[gpui_kit::test]
+  fn namesakes_get_folders_until_one_window_closes(cx: &mut TestAppContext) {
+    init_app(cx);
+    cx.update(crate::install_last_window_quit);
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["one", "two"] {
+      let folder = dir.path().join(name);
+      fs::create_dir(&folder).unwrap();
+      let path = folder.join("notes.txt");
+      fs::write(&path, name).unwrap();
+      cx.update(|cx| open_document_window(path, cx));
+      cx.run_until_parked();
+    }
+    let titles = |cx: &TestAppContext| {
+      let mut titles = cx
+        .windows()
+        .into_iter()
+        .map(|handle| gpui_kit::VisualTestContext::from_window(handle, cx).window_title().unwrap())
+        .collect::<Vec<_>>();
+      titles.sort();
+      titles
+    };
+    assert_eq!(titles(cx), ["notes.txt (one)", "notes.txt (two)"]);
+    close_last_window(cx);
+    cx.run_until_parked();
+    assert_eq!(titles(cx), ["notes.txt"]);
+  }
+
+  #[gpui_kit::test]
+  fn clipboard_windows_keep_the_resized_dimensions_but_not_the_position(cx: &mut TestAppContext) {
+    use gpui_kit::{ClipboardItem, px, size};
+
+    init_app(cx);
+    cx.update(|cx| {
+      cx.set_global(crate::settings::SettingsStore::new(None));
+      crate::attach_app_handlers(cx);
+    });
+    cx.write_to_clipboard(ClipboardItem::new_string("clipboard text".to_owned()));
+    cx.update(|cx| cx.dispatch_action(&crate::actions::NewFromClipboard));
+    cx.run_until_parked();
+    let first = cx.windows()[0];
+    let resized = size(px(540.), px(420.));
+    cx.simulate_window_resize(first, resized);
+    cx.dispatch_action(first, crate::actions::NewFromClipboard);
+    cx.run_until_parked();
+    let second = cx.windows().into_iter().find(|window| *window != first).unwrap();
+    let original = first.update(cx, |_, window, _| window.bounds()).unwrap();
+    let opened = second.update(cx, |_, window, _| window.bounds()).unwrap();
+    assert_eq!(opened.size, resized);
+    assert_ne!(opened.origin, original.origin);
+  }
+
+  #[gpui_kit::test]
+  fn simultaneous_opens_fit_the_display_and_full_screen_targets_only_its_window(cx: &mut TestAppContext) {
+    init_app(cx);
+    let display = cx.update(|cx| {
+      crate::app_state::set_window_size(openit_core::app_state::WindowSize { width: 20_000., height: 20_000. }, cx);
+      super::open_untitled_text("first".to_owned(), cx);
+      super::open_untitled_text("second".to_owned(), cx);
+      cx.primary_display().unwrap().visible_bounds()
+    });
+    cx.run_until_parked();
+    let [first, second] = cx.windows().try_into().unwrap();
+    let bounds = |handle: gpui_kit::AnyWindowHandle, cx: &mut TestAppContext| {
+      handle.update(cx, |_, window, _| window.bounds()).unwrap()
+    };
+    let a = bounds(first, cx);
+    let b = bounds(second, cx);
+    assert_ne!(a.origin, b.origin);
+    for window in [a, b] {
+      assert!(window.right() <= display.right() && window.bottom() <= display.bottom());
+      assert!(window.origin.x >= display.origin.x && window.origin.y >= display.origin.y);
+    }
+    second.update(cx, |_, window, _| window.activate_window()).unwrap();
+    cx.dispatch_action(first, crate::actions::ToggleFullScreen);
+    cx.run_until_parked();
+    assert!(first.update(cx, |_, window, _| window.is_fullscreen()).unwrap());
+    assert!(!second.update(cx, |_, window, _| window.is_fullscreen()).unwrap());
+  }
+
+  #[gpui_kit::test]
+  fn missing_recent_is_reported_and_only_that_file_is_removed(cx: &mut TestAppContext) {
+    init_app(cx);
+    cx.update(crate::attach_shell_actions);
+    open_empty(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let keep = dir.path().join("kept.txt");
+    let missing = dir.path().join("gone.txt");
+    fs::write(&keep, "kept").unwrap();
+    cx.update(|cx| {
+      crate::app_state::record_recent(&keep, cx);
+      crate::app_state::record_recent(&missing, cx);
+    });
+    let handle = cx.windows()[0];
+    cx.dispatch_action(handle, crate::actions::OpenRecent { path: missing });
+    cx.run_until_parked();
+    assert!(cx.pending_prompt().unwrap().0.contains("gone.txt"));
+    assert_eq!(cx.update(|cx| crate::app_state::recent(cx)), [keep]);
+    cx.simulate_prompt_answer("Close");
+    cx.dispatch_action(handle, crate::actions::ClearRecent);
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| crate::app_state::recent(cx)), Vec::<PathBuf>::new());
+  }
+
+  #[gpui_kit::test]
   fn open_document_window_loads_in_the_background_and_opens_one_window(cx: &mut TestAppContext) {
     init_app(cx);
     let dir = tempfile::tempdir().unwrap();
@@ -809,15 +1325,34 @@ mod tests {
   }
 
   #[gpui_kit::test]
-  fn a_missing_file_reaches_neither_a_window_nor_the_system_opener(cx: &mut TestAppContext) {
+  fn launching_with_only_a_missing_file_shows_the_reason_in_an_empty_window(cx: &mut TestAppContext) {
     let recorded = init_app(cx);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("missing.txt");
 
-    cx.update(|cx| open_document_window(path, cx));
+    let store = RecoveryStore::open(dir.path().join("drafts")).unwrap();
+    cx.update(|cx| open_startup_windows(&store, vec![path], cx));
     cx.run_until_parked();
 
-    assert_eq!(cx.windows().len(), 0);
+    assert_eq!(cx.windows().len(), 1);
+    assert!(cx.windows()[0].downcast::<crate::empty_view::EmptyView>().is_some());
+    assert!(cx.pending_prompt().unwrap().0.contains("missing.txt"));
+    assert!(handed_off(&recorded).is_empty(), "{:?}", handed_off(&recorded));
+  }
+
+  #[gpui_kit::test]
+  fn opening_a_folder_does_not_replace_the_empty_window_or_hand_it_off(cx: &mut TestAppContext) {
+    let recorded = init_app(cx);
+    open_empty(cx);
+    let handle = cx.windows()[0];
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("not-a-file");
+    fs::create_dir(&folder).unwrap();
+    cx.update(|cx| apply_open_request(vec![folder], cx));
+    cx.run_until_parked();
+    assert_eq!(cx.windows(), [handle]);
+    let (title, detail) = cx.pending_prompt().unwrap();
+    assert!(title.contains("not-a-file") && detail.contains("folder"));
     assert!(handed_off(&recorded).is_empty(), "{:?}", handed_off(&recorded));
   }
 
@@ -883,6 +1418,7 @@ mod tests {
     cx.run_until_parked();
 
     assert_eq!(handed_off(&recorded).len(), 1, "the shell handing it back must not loop");
+    assert!(cx.pending_prompt().unwrap().0.contains("archive.zip"));
   }
   #[gpui_kit::test]
   fn drafts_open_before_cli_paths_and_deduplicate(cx: &mut TestAppContext) {
@@ -970,6 +1506,29 @@ mod tests {
       .save(&path)
       .unwrap();
     path
+  }
+
+  #[gpui_kit::test]
+  fn turning_the_image_during_a_replacement_load_requires_a_decision(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let (_dir, _store) = crate::document_view::tests::install_globals(cx);
+    let doc = tempfile::tempdir().unwrap();
+    let path = write_png(doc.path(), "pic.png");
+    let next = doc.path().join("next.md");
+    fs::write(&next, "next").unwrap();
+    let loaded = openit_core::document::load_image(&path).unwrap();
+    let (view, cx) = cx.add_window_view(|window, cx| ImageView::open(path, loaded, None, SessionId::new(), window, cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+      super::confirm_leave_root(next, window, cx);
+      window.dispatch_action(Box::new(crate::actions::RotateRight), cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    assert!(cx.update(|window, _| window.root::<ImageView>().flatten() == Some(view.clone())));
+    assert!(view.read_with(cx, |view, _| view.is_dirty()));
   }
 
   #[gpui_kit::test]
@@ -1131,6 +1690,7 @@ mod tests {
     let second = dir.path().join("b.txt");
     fs::write(&first, "a").unwrap();
     fs::write(&second, "b").unwrap();
+    let recent = [second.canonicalize().unwrap(), first.canonicalize().unwrap()];
 
     cx.update(|cx| apply_open_request(vec![first], cx));
     cx.run_until_parked();
@@ -1146,6 +1706,7 @@ mod tests {
     cx.update(|cx| apply_open_request(vec![second], cx));
     cx.run_until_parked();
     assert_eq!(cx.windows().len(), 2, "a second request opens a new window");
+    assert_eq!(cx.update(|cx| crate::app_state::recent(cx)), recent);
   }
 
   #[gpui_kit::test]

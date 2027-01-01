@@ -5,25 +5,23 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui_kit::base::actions::Cancel;
-use gpui_kit::component::command::{Command, CommandItem, CommandState};
+use gpui_kit::component::command::{CommandItem, CommandState};
 use gpui_kit::component::{Disableable as _, Icon, IndexPath, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-  AnyElement, AppContext, Context, Entity, EventEmitter, FontWeight, Hsla, IntoElement, Render, SharedString, Window,
-  div, px,
+  AnyElement, AppContext, Context, Entity, EventEmitter, Hsla, IntoElement, Render, SharedString, Window, div, px,
 };
 use openit_core::browse::{self, Entry, Ranked};
 use openit_core::git;
 use openit_core::kind::DocumentKind;
 
-use crate::status_pickers::{overlay_frame, select_row_in_view};
+use crate::status_pickers::{highlighted_label, overlay_frame, picker_command, picker_note, render_picker};
 use crate::theme::{ActivePalette, hsla};
 use crate::title_bar::tooltip;
 use crate::window::replace_document;
 
-const PLACEHOLDER: &str = "Go to File";
+const PLACEHOLDER: &str = "Go to a file...";
 const DEBOUNCE_MS: u64 = 100;
-const ROW_HEIGHT: f32 = 26.;
 
 /// What the nearby-files picker decided.
 pub enum NearbyPickerEvent {
@@ -33,13 +31,14 @@ pub enum NearbyPickerEvent {
 
 enum Listing {
   Pending,
-  Rows { dir: PathBuf, items: Vec<Ranked> },
-  Failed { message: String },
-}
-
-enum BrowseOutcome {
-  Rows(Vec<Ranked>),
-  Failed(String),
+  Rows {
+    dir: PathBuf,
+    items: Vec<Ranked>,
+    note: Option<SharedString>,
+  },
+  Failed {
+    message: String,
+  },
 }
 
 /// Files with uncommitted git changes in one directory, as git answered.
@@ -58,8 +57,8 @@ pub struct NearbyPicker {
   generation: u64,
   /// File name of the open document, marked and preselected in its own directory.
   current_file: Option<String>,
-  /// The query the current listing was built for; differs from `input` while a search is in flight.
-  listed_input: String,
+  /// The query that produced the visible rows, distinct from an in-flight query.
+  listed_generation: u64,
   preselected: bool,
   pending_selection: Option<usize>,
   /// Row of a Return that arrived before its listing did.
@@ -92,7 +91,7 @@ impl NearbyPicker {
       prefix_dir: origin.clone(),
       origin,
       input: String::new(),
-      listed_input: String::new(),
+      listed_generation: 0,
       listing: Listing::Pending,
       generation: 0,
       current_file,
@@ -103,7 +102,7 @@ impl NearbyPicker {
       changes_generation: 0,
       changes: None,
     };
-    picker.schedule(false, cx);
+    picker.schedule(String::new(), false, cx);
     picker
   }
 
@@ -115,45 +114,75 @@ impl NearbyPicker {
   fn on_query_change(&mut self, input: &str, cx: &mut Context<Self>) {
     input.clone_into(&mut self.input);
     self.pending_confirm = None;
-    let (dir, _) = browse::parse(&self.input, &self.origin);
+    let (dir, needle) = browse::parse(input, &self.origin);
     self.prefix_dir = dir;
-    self.schedule(true, cx);
+    self.schedule(needle, true, cx);
     cx.notify();
   }
 
-  fn schedule(&mut self, debounce: bool, cx: &Context<Self>) {
+  fn schedule(&mut self, needle: String, debounce: bool, cx: &Context<Self>) {
     self.generation = self.generation.saturating_add(1);
     let generation = self.generation;
-    let input = self.input.clone();
-    let origin = self.origin.clone();
     cx.spawn(async move |this, cx| {
       if debounce {
         cx.background_executor().timer(Duration::from_millis(DEBOUNCE_MS)).await;
       }
-      let Some((dir, needle)) = this
+      let Some((dir, current)) = this
         .update(cx, |this, _| {
-          (this.generation == generation).then(|| browse::parse(&input, &origin))
+          (this.generation == generation).then(|| {
+            let current = if this.prefix_dir == this.origin {
+              this.current_file.clone()
+            } else {
+              None
+            };
+            (this.prefix_dir.clone(), current)
+          })
         })
         .ok()
         .flatten()
       else {
         return;
       };
-      let listed_dir = dir.clone();
-      let outcome = cx.background_spawn(async move { browse_outcome(&dir, &needle) }).await;
-      let _ = this.update(cx, |this, cx| this.apply_outcome(&input, listed_dir, outcome, cx));
+      let (dir, outcome) = cx
+        .background_spawn(async move {
+          let result = browse::list(&dir, &needle, current.as_deref());
+          (dir, result)
+        })
+        .await;
+      let _ = this.update(cx, |this, cx| this.apply_outcome(generation, dir, outcome, cx));
     })
     .detach();
   }
 
-  fn apply_outcome(&mut self, input: &str, dir: PathBuf, outcome: BrowseOutcome, cx: &mut Context<Self>) {
-    if self.input != input {
+  fn apply_outcome(
+    &mut self,
+    generation: u64,
+    dir: PathBuf,
+    outcome: Result<browse::Listing, openit_core::Error>,
+    cx: &mut Context<Self>,
+  ) {
+    if self.generation != generation {
       return;
     }
-    self.prefix_dir.clone_from(&dir);
-    input.clone_into(&mut self.listed_input);
+    self.listed_generation = generation;
+    let input = &self.input;
     self.listing = match outcome {
-      BrowseOutcome::Rows(items) => {
+      Ok(listing) => {
+        let note = listing_note(&listing);
+        let mut items = listing.items;
+        if (input.is_empty() || input.ends_with(['/', '\\'])) && dir.parent().is_some() {
+          items.insert(
+            0,
+            Ranked {
+              entry: Entry {
+                name: "..".to_owned(),
+                is_dir: true,
+                kind: DocumentKind::Unsupported,
+              },
+              positions: Vec::new(),
+            },
+          );
+        }
         if !self.preselected && input.is_empty() {
           self.preselected = true;
           self.pending_selection = self.current_file.as_deref().and_then(|current| {
@@ -163,9 +192,9 @@ impl NearbyPicker {
           });
         }
         self.ask_changes(&dir, cx);
-        Listing::Rows { dir, items }
+        Listing::Rows { dir, items, note }
       },
-      BrowseOutcome::Failed(message) => Listing::Failed { message },
+      Err(error) => Listing::Failed { message: error.to_string() },
     };
     cx.notify();
   }
@@ -214,7 +243,7 @@ impl NearbyPicker {
   /// is debounced and runs off the main thread), the row index would point at the wrong file, so
   /// the pick waits for the listing that matches the typed query.
   fn request_confirm(&mut self, index: IndexPath, window: &mut Window, cx: &mut Context<Self>) {
-    if self.listed_input == self.input && matches!(self.listing, Listing::Rows { .. }) {
+    if self.listed_generation == self.generation && matches!(self.listing, Listing::Rows { .. }) {
       self.confirm(index, window, cx);
     } else {
       self.pending_confirm = Some(index.row);
@@ -223,7 +252,7 @@ impl NearbyPicker {
   }
 
   fn confirm(&self, index: IndexPath, window: &mut Window, cx: &mut Context<Self>) {
-    let Listing::Rows { dir, items } = &self.listing else {
+    let Listing::Rows { dir, items, .. } = &self.listing else {
       return;
     };
     let Some(ranked) = items.get(index.row) else {
@@ -266,21 +295,25 @@ fn format_prefix(dir: &Path) -> String {
 }
 
 fn input_for_entered_dir(input: &str, name: &str) -> String {
-  match input.rsplit_once('/') {
+  match input.rsplit_once(['/', '\\']) {
     Some(("", _)) => format!("/{name}/"),
     Some((left, _)) => format!("{left}/{name}/"),
     None => format!("{name}/"),
   }
 }
 
-fn browse_outcome(dir: &Path, needle: &str) -> BrowseOutcome {
-  let show_dotfiles = needle.starts_with('.');
-  match browse::list(dir, show_dotfiles) {
-    Ok(entries) => BrowseOutcome::Rows(browse::rank(&entries, needle)),
-    Err(error) => {
-      tracing::debug!(path = %dir.display(), %error, "directory is unreadable");
-      BrowseOutcome::Failed(error.to_string())
+fn listing_note(listing: &browse::Listing) -> Option<SharedString> {
+  let shown = listing.items.len();
+  let total = listing.total;
+  let hidden = listing.unsupported;
+  let noun = if hidden == 1 { "file" } else { "files" };
+  match (shown < total, hidden > 0) {
+    (true, true) => {
+      Some(format!("Showing {shown} of {total}. Type to narrow the list. {hidden} unsupported {noun} hidden.").into())
     },
+    (true, false) => Some(format!("Showing {shown} of {total}. Type to narrow the list.").into()),
+    (false, true) => Some(format!("{hidden} unsupported {noun} hidden.").into()),
+    (false, false) => None,
   }
 }
 
@@ -303,11 +336,22 @@ fn row_has_changes(ranked: &Ranked, changed: Option<&HashSet<String>>) -> bool {
 fn command_item(ranked: &Ranked, current_file: Option<&str>, has_changes: bool) -> CommandItem {
   let ranked = ranked.clone();
   let current = !ranked.entry.is_dir && current_file == Some(ranked.entry.name.as_str());
-  CommandItem::new().child(move |_, cx| {
+  let mut name = if ranked.entry.name == ".." {
+    "Parent folder".to_owned()
+  } else {
+    ranked.display_name()
+  };
+  if current {
+    name.push_str(" (current)");
+  }
+  if has_changes {
+    name.push_str(", uncommitted changes");
+  }
+  CommandItem::new().label(name).checked(current).child(move |_, cx| {
     let palette = cx.global::<ActivePalette>().0;
     let muted = hsla(palette.muted_foreground);
     let changes = has_changes.then(|| hsla(palette.git_modified));
-    highlighted_row(&ranked, current, changes, muted)
+    highlighted_row(&ranked, changes, muted)
   })
 }
 
@@ -326,43 +370,27 @@ const fn row_icon(entry: &Entry) -> &'static str {
 }
 
 /// One picker row. `changes` carries the marker color when the file has uncommitted git changes.
-fn highlighted_row(ranked: &Ranked, current: bool, changes: Option<Hsla>, muted: Hsla) -> AnyElement {
-  let matched: HashSet<u32> = ranked.positions.iter().copied().collect();
-  let mut runs: Vec<(String, bool)> = Vec::new();
-  for (index, ch) in ranked.entry.name.chars().enumerate() {
-    let hit = u32::try_from(index).is_ok_and(|index| matched.contains(&index));
-    match runs.last_mut() {
-      Some((text, flag)) if *flag == hit => text.push(ch),
-      _ => runs.push((ch.to_string(), hit)),
-    }
-  }
-  if ranked.entry.is_dir {
-    match runs.last_mut() {
-      Some((text, false)) => text.push('/'),
-      _ => runs.push(("/".to_owned(), false)),
-    }
-  }
+fn highlighted_row(ranked: &Ranked, changes: Option<Hsla>, muted: Hsla) -> AnyElement {
+  let mut positions = ranked.positions.iter().copied().peekable();
+  let hits = ranked.entry.name.char_indices().enumerate().filter_map(|(index, (start, ch))| {
+    let index = u32::try_from(index).ok()?;
+    positions.next_if_eq(&index).map(|_| start..start + ch.len_utf8())
+  });
   div()
-    .h(px(ROW_HEIGHT))
-    .w_full()
+    .flex_1()
+    .min_w_0()
     .flex()
     .items_center()
     .gap_2()
     .text_size(px(13.))
     .child(Icon::empty().path(row_icon(&ranked.entry)).small().text_color(muted))
-    .child(
-      div().flex().children(
-        runs
-          .into_iter()
-          .map(|(text, hit)| div().when(hit, |el| el.font_weight(FontWeight::BOLD)).child(text)),
-      ),
-    )
-    .when(current, |row| row.child(div().text_color(muted).child("(current)")))
+    .child(highlighted_label(ranked.display_name().into(), hits))
     .when_some(changes, |row, color| {
-      row.child(div().flex_1()).child(
+      row.child(
         div()
           .id(SharedString::new(format!("changes-{}", ranked.entry.name)))
           .flex()
+          .flex_shrink_0()
           .tooltip(|window, cx| tooltip("Uncommitted changes".into(), None, window, cx))
           .child(Icon::empty().path("icons/file-diff.svg").small().text_color(color)),
       )
@@ -372,14 +400,7 @@ fn highlighted_row(ranked: &Ranked, current: bool, changes: Option<Hsla>, muted:
 
 impl Render for NearbyPicker {
   fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-    if let Some(row) = self.pending_selection.take() {
-      let total = match &self.listing {
-        Listing::Rows { items, .. } => items.len(),
-        Listing::Pending | Listing::Failed { .. } => 0,
-      };
-      select_row_in_view(&self.state, row, total, window);
-    }
-    let fresh = self.listed_input == self.input && matches!(self.listing, Listing::Rows { .. });
+    let fresh = self.listed_generation == self.generation && matches!(self.listing, Listing::Rows { .. });
     if let Some(row) = self.pending_confirm.filter(|_| fresh) {
       self.pending_confirm = None;
       let this = cx.entity();
@@ -391,19 +412,28 @@ impl Render for NearbyPicker {
     let this = cx.entity().downgrade();
     let prefix = format_prefix(&self.prefix_dir);
     let muted = hsla(palette.muted_foreground);
-    let items = command_items(&self.listing, self.current_file.as_deref(), self.listed_changes());
+    let (current, note) = match &self.listing {
+      Listing::Rows { dir, note, .. } => (self.current_file.as_deref().filter(|_| dir == &self.origin), note.clone()),
+      _ => (None, None),
+    };
+    let items = command_items(&self.listing, current, self.listed_changes());
     let on_query = this.clone();
     let on_confirm = this.clone();
     let on_cancel = this;
-    let command = Command::new(&self.state)
+    let command = picker_command(&self.state, PLACEHOLDER, &palette)
       .filterable(false)
-      .placeholder(PLACEHOLDER)
-      .max_h(px(440.))
-      .bordered(false)
-      .w_full()
-      .bg(hsla(palette.sidebar))
-      .text_size(px(13.))
-      .header(move |_, _, _| div().px_3().py_1().text_size(px(12.)).text_color(muted).child(prefix.clone()))
+      .header(move |_, _, _| {
+        div()
+          .px_3()
+          .py_1()
+          .truncate()
+          .text_size(px(12.))
+          .text_color(muted)
+          .child(prefix.clone())
+      })
+      .when_some(note, |command, note| {
+        command.footer(move |_, _, cx| picker_note(note.clone(), cx))
+      })
       .on_query(move |query, _, cx| {
         let query = query.to_string();
         let _ = on_query.update(cx, |this, cx| this.on_query_change(&query, cx));
@@ -415,6 +445,13 @@ impl Render for NearbyPicker {
         let _ = on_cancel.update(cx, |_, cx| Self::close(cx));
       })
       .items(items);
+    let command = render_picker(
+      command,
+      &self.state,
+      self.pending_selection.take().map(IndexPath::new),
+      window,
+      cx,
+    );
     overlay_frame(
       "nearby-picker-backdrop",
       &palette,
@@ -467,7 +504,7 @@ mod tests {
   use std::time::Duration;
 
   use gpui_kit::{TestAppContext, VisualTestContext};
-  use openit_core::browse::{list, rank};
+  use openit_core::browse::list;
 
   use super::*;
 
@@ -500,6 +537,48 @@ mod tests {
   }
 
   #[gpui_kit::test]
+  fn a_large_folder_selects_the_open_file_and_reports_omissions_until_filtered(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    for n in 0..110 {
+      fs::write(dir.path().join(format!("file-{n:03}.md")), "").unwrap();
+    }
+    fs::write(dir.path().join("hidden.docx"), "").unwrap();
+    let (picker, cx) = open_picker(cx, &dir.path().join("file-109.md"));
+    picker.read_with(cx, |picker, cx| {
+      let row = picker.state.read(cx).selected_index().unwrap().row;
+      assert_eq!(picker.row_names()[row], "file-109.md");
+      let Listing::Rows { note: Some(note), .. } = &picker.listing else {
+        panic!("the counts are missing")
+      };
+      assert!(note.contains("100 of 110") && note.contains("1 unsupported"));
+    });
+    cx.simulate_input("109");
+    wait_for_listing(cx);
+    picker.read_with(cx, |picker, _| {
+      assert_eq!(picker.row_names(), ["file-109.md"]);
+      let Listing::Rows { note: Some(note), .. } = &picker.listing else {
+        panic!("the hidden count is missing")
+      };
+      assert!(!note.contains("100 of 110") && note.contains("1 unsupported"));
+    });
+  }
+
+  #[gpui_kit::test]
+  fn the_parent_row_opens_the_parent_folder(cx: &mut TestAppContext) {
+    let (_keep, _, notes) = markdown_tree();
+    let (picker, cx) = open_picker(cx, &notes);
+    cx.simulate_keystrokes("up up enter");
+    wait_for_listing(cx);
+    assert_eq!(picker.read_with(cx, NearbyPicker::query_text), "../");
+    assert!(
+      picker
+        .read_with(cx, |picker, _| picker.row_names())
+        .iter()
+        .any(|row| row == "sibling.md")
+    );
+  }
+
+  #[gpui_kit::test]
   fn typing_dotdot_on_a_markdown_window_changes_the_prefix_and_rows(cx: &mut TestAppContext) {
     let (_keep, folder, notes) = markdown_tree();
     let (picker, cx) = open_picker(cx, &notes);
@@ -507,7 +586,7 @@ mod tests {
     let before_prefix = picker.read_with(cx, |picker, _| picker.prefix_text());
     let before_rows = picker.read_with(cx, |picker, _| picker.row_names());
     assert!(before_prefix.contains(folder.file_name().unwrap().to_str().unwrap()));
-    assert_eq!(before_rows, ["sub/", "notes.md"]);
+    assert_eq!(before_rows, ["../", "sub/", "notes.md"]);
 
     picker.update_in(cx, |picker, window, cx| picker.type_query("../", window, cx));
     wait_for_listing(cx);
@@ -522,14 +601,17 @@ mod tests {
   fn enter_on_a_directory_row_lists_that_directory(cx: &mut TestAppContext) {
     let (_keep, _folder, notes) = markdown_tree();
     let (picker, cx) = open_picker(cx, &notes);
-    assert_eq!(picker.read_with(cx, |picker, _| picker.row_names()), ["sub/", "notes.md"]);
+    assert_eq!(
+      picker.read_with(cx, |picker, _| picker.row_names()),
+      ["../", "sub/", "notes.md"]
+    );
 
-    picker.update_in(cx, |picker, window, cx| picker.confirm(IndexPath::new(0), window, cx));
+    picker.update_in(cx, |picker, window, cx| picker.confirm(IndexPath::new(1), window, cx));
     cx.run_until_parked();
     wait_for_listing(cx);
 
     assert_eq!(picker.read_with(cx, NearbyPicker::query_text), "sub/");
-    assert_eq!(picker.read_with(cx, |picker, _| picker.row_names()), ["inner.md"]);
+    assert_eq!(picker.read_with(cx, |picker, _| picker.row_names()), ["../", "inner.md"]);
   }
 
   #[gpui_kit::test]
@@ -538,19 +620,18 @@ mod tests {
     let (picker, cx) = open_picker(cx, &notes);
 
     picker.update_in(cx, |picker, window, cx| picker.type_query("notes", window, cx));
+    let first_query = picker.read_with(cx, |picker, _| picker.generation);
     picker.update_in(cx, |picker, window, cx| picker.type_query("sub", window, cx));
 
-    let first = list(&folder, false).unwrap();
-    let first_rows = rank(&first, "notes");
+    let first = list(&folder, "notes", None);
     picker.update(cx, |picker, cx| {
-      picker.apply_outcome("notes", folder.clone(), BrowseOutcome::Rows(first_rows), cx);
+      picker.apply_outcome(first_query, folder.clone(), first, cx);
     });
     assert_ne!(picker.read_with(cx, |picker, _| picker.row_names()), ["notes.md"]);
 
-    let second = list(&folder, false).unwrap();
-    let second_rows = rank(&second, "sub");
+    let second = list(&folder, "sub", None);
     picker.update(cx, |picker, cx| {
-      picker.apply_outcome("sub", folder, BrowseOutcome::Rows(second_rows), cx);
+      picker.apply_outcome(picker.generation, folder, second, cx);
     });
     assert_eq!(picker.read_with(cx, |picker, _| picker.row_names()), ["sub/"]);
   }
@@ -603,7 +684,7 @@ mod tests {
 
     assert_eq!(
       picker.read_with(cx, |picker, _| picker.row_names()),
-      ["docs/", "changed.md", "clean.md"]
+      ["../", "docs/", "changed.md", "clean.md"]
     );
     assert_eq!(picker.read_with(cx, |picker, _| picker.marked_rows()), ["changed.md"]);
   }
@@ -613,7 +694,10 @@ mod tests {
     let (_keep, _folder, notes) = markdown_tree();
     let (picker, cx) = open_picker(cx, &notes);
 
-    assert_eq!(picker.read_with(cx, |picker, _| picker.row_names()), ["sub/", "notes.md"]);
+    assert_eq!(
+      picker.read_with(cx, |picker, _| picker.row_names()),
+      ["../", "sub/", "notes.md"]
+    );
     assert_eq!(picker.read_with(cx, |picker, _| picker.marked_rows()), Vec::<String>::new());
   }
 }

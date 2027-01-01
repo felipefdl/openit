@@ -62,18 +62,50 @@ pub fn settled(cx: &mut App) {
   finish(cx);
 }
 
-/// One open request failed. A refusal of the file itself goes to the system's
-/// default application; anything else stays OpenIt's problem.
-pub fn failed(path: &Path, error: &Error, cx: &mut App) {
-  if hands_off(error) {
-    hand_off(path, cx);
-  } else {
-    tracing::error!(%error, "open failed");
-  }
-  finish(cx);
+/// Only an explicit file-open request may launch another application. A
+/// link in untrusted document content never grants that permission.
+pub(crate) enum OpenOrigin {
+  User,
+  Link(gpui_kit::WeakEntity<crate::document_view::DocumentView>),
 }
 
-fn hand_off(path: &Path, cx: &mut App) {
+fn open_reason(error: &Error) -> String {
+  match error {
+    Error::Read { source, .. } if source.kind() == std::io::ErrorKind::InvalidInput => {
+      "Choose a file, not a folder or device.".to_owned()
+    },
+    Error::Read { source, .. } => source.kind().to_string(),
+    Error::TooLarge { size, limit, .. } => format!("{size} bytes exceeds the {limit} byte limit"),
+    Error::NotUtf8 { .. } => "not UTF-8 text".to_owned(),
+    Error::Unsupported { .. } => "not a text file OpenIt can read".to_owned(),
+    Error::Decode { reason, .. } => format!("cannot read the image: {reason}"),
+    _ => error.to_string(),
+  }
+}
+
+impl OpenOrigin {
+  pub(crate) fn failed(&self, path: &Path, error: &Error, requester: Option<gpui_kit::AnyWindowHandle>, cx: &mut App) {
+    if let Self::Link(source) = self {
+      let _ = source.update(cx, |view, cx| {
+        let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+        let message = format!("Cannot open {name}: {}", open_reason(error));
+        view.show_notice(message.into(), Some(path.to_owned()), cx);
+      });
+      finish(cx);
+      return;
+    }
+    if !hands_off(error) || !hand_off(path, cx) {
+      let mut detail = open_reason(error);
+      if hands_off(error) {
+        detail.push_str(". The system sent this file back to OpenIt. Choose another app to open it.");
+      }
+      crate::window::show_error_in(requester, format!("Cannot open {}", path.display()), detail, cx);
+    }
+    finish(cx);
+  }
+}
+
+fn hand_off(path: &Path, cx: &mut App) -> bool {
   let opener = {
     let handoff = cx.default_global::<Handoff>();
     if handoff.guard.admit(path, Instant::now()) {
@@ -85,10 +117,11 @@ fn hand_off(path: &Path, cx: &mut App) {
   };
   let Some(opener) = opener else {
     tracing::warn!(path = %path.display(), "the system opener handed this file back; not opening it again");
-    return;
+    return false;
   };
   tracing::info!(path = %path.display(), "no reader for this file; opening it with the system's default application");
   opener.open(path, cx);
+  true
 }
 
 fn finish(cx: &mut App) {

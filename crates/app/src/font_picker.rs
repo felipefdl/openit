@@ -1,20 +1,17 @@
-//! Font picker: a command palette that previews the highlighted family and writes one `[font]` key
-//! on confirm.
+//! Font picker: preview a family and commit just one `[font]` key.
 
 use std::time::Duration;
 
-use gpui_kit::base::actions::{Cancel, SelectDown, SelectUp};
+use gpui_kit::base::actions::Cancel;
 use gpui_kit::component::IndexPath;
-use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
+use gpui_kit::component::command::{CommandItem, CommandState};
 use gpui_kit::component::theme::Theme;
 use gpui_kit::prelude::*;
-use gpui_kit::{
-  App, AppContext, Context, Entity, EventEmitter, IntoElement, MouseButton, Render, SharedString, Task, Window, div, px,
-};
+use gpui_kit::{App, AppContext, Context, Entity, EventEmitter, IntoElement, Render, SharedString, Task, Window};
 
-use crate::settings::SettingsStore;
-use crate::status_pickers::select_row_in_view;
-use crate::theme::{ActivePalette, hsla, overlay_border};
+use crate::settings::{AppSettings, SettingsStore};
+use crate::status_pickers::{overlay_frame, picker_command, render_picker};
+use crate::theme::ActivePalette;
 
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(80);
 
@@ -30,8 +27,15 @@ pub enum FontSlot {
 impl FontSlot {
   const fn placeholder(self) -> &'static str {
     match self {
-      Self::Ui => "Select UI Font",
-      Self::Code => "Select Code Font",
+      Self::Ui => "Select a UI font...",
+      Self::Code => "Select a code font...",
+    }
+  }
+
+  const fn family(self, theme: &mut Theme) -> &mut SharedString {
+    match self {
+      Self::Ui => &mut theme.font_family,
+      Self::Code => &mut theme.mono_font_family,
     }
   }
 }
@@ -41,55 +45,72 @@ pub enum FontPickerEvent {
   Close,
 }
 
-/// Whether the picker has settled and how.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Outcome {
-  Open,
-  Committed,
-  Cancelled,
+struct Choice {
+  label: SharedString,
+  family: Option<SharedString>,
 }
 
 /// Font family command palette. One type, two slots.
 pub struct FontPicker {
   slot: FontSlot,
   state: Entity<CommandState>,
-  names: Vec<String>,
-  query: String,
-  outcome: Outcome,
-  needs_initial_selection: bool,
-  previewed: Option<String>,
+  choices: Vec<Choice>,
+  current: usize,
   preview_task: Option<Task<()>>,
-  saved_ui: SharedString,
-  saved_code: SharedString,
+  saved: Option<SharedString>,
 }
 
 impl EventEmitter<FontPickerEvent> for FontPicker {}
 
 impl FontPicker {
-  /// Open the picker on the current family for `slot`, with search focused,
-  /// listing every family the platform reports.
+  /// Open the picker on the configured family, including an unavailable one.
   pub fn new(slot: FontSlot, window: &mut Window, cx: &mut Context<Self>) -> Self {
     let names = cx.text_system().all_font_names();
     Self::with_names(slot, names, window, cx)
   }
 
-  /// Open the picker over `names`.
   fn with_names(slot: FontSlot, names: Vec<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
     let state = cx.new(|cx| CommandState::new(window, cx));
     state.update(cx, |state, cx| state.focus(window, cx));
-    let previewed = Some(current_name(slot, cx).to_string());
-    let theme = Theme::global(cx);
+    let font = &cx.global::<AppSettings>().0.font;
+    let configured = match slot {
+      FontSlot::Ui => font.ui.as_deref(),
+      FontSlot::Code => font.code.as_deref(),
+    };
+    let mut choices = Vec::with_capacity(names.len() + 1);
+    choices.push(Choice {
+      label: "System Default".into(),
+      family: None,
+    });
+    choices.extend(names.into_iter().map(|name| {
+      let family = SharedString::from(name);
+      Choice {
+        label: family.clone(),
+        family: Some(family),
+      }
+    }));
+    let current = configured.map_or(0, |name| {
+      choices
+        .iter()
+        .position(|choice| choice.family.as_deref() == Some(name))
+        .unwrap_or_else(|| {
+          let row = choices.len();
+          let family = SharedString::from(name.to_owned());
+          choices.push(Choice {
+            label: family.clone(),
+            family: Some(family),
+          });
+          row
+        })
+    });
+    let saved = Some(slot.family(Theme::global_mut(cx)).clone());
     Self {
       slot,
       state,
-      names,
-      query: String::new(),
-      outcome: Outcome::Open,
-      needs_initial_selection: true,
-      previewed,
+      choices,
+      current,
       preview_task: None,
-      saved_ui: theme.font_family.clone(),
-      saved_code: theme.mono_font_family.clone(),
+      saved,
     }
   }
 
@@ -103,84 +124,48 @@ impl FontPicker {
     self.state.update(cx, |state, cx| state.focus(window, cx));
   }
 
-  /// Restore the saved pair unless the user confirmed a pick.
+  /// Restore the saved family unless the user confirmed a pick.
   pub fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
     self.preview_task = None;
-    match self.outcome {
-      Outcome::Open => {
-        self.outcome = Outcome::Cancelled;
-        let theme = Theme::global_mut(cx);
-        theme.font_family = self.saved_ui.clone();
-        theme.mono_font_family = self.saved_code.clone();
-        Theme::sync_base(cx);
-        window.refresh();
-      },
-      Outcome::Committed | Outcome::Cancelled => {},
+    if let Some(saved) = self.saved.take() {
+      self.apply(Some(saved), window, cx);
     }
   }
 
-  fn filtered(&self) -> Vec<&str> {
-    let needle = self.query.trim().to_lowercase();
-    self
-      .names
-      .iter()
-      .map(String::as_str)
-      .filter(|name| needle.is_empty() || name.to_lowercase().contains(&needle))
-      .collect()
-  }
-
-  fn name_at(&self, path: IndexPath) -> Option<String> {
-    self.filtered().get(path.row).map(|name| (*name).to_owned())
-  }
-
-  fn preview(slot: FontSlot, name: &str, window: &mut Window, cx: &mut App) {
-    let theme = Theme::global_mut(cx);
-    match slot {
-      FontSlot::Ui => theme.font_family = SharedString::from(name),
-      FontSlot::Code => theme.mono_font_family = SharedString::from(name),
+  fn apply(&self, family: Option<SharedString>, window: &mut Window, cx: &mut App) {
+    let family = family.unwrap_or_else(|| self.slot.family(&mut Theme::default()).clone());
+    let active = self.slot.family(Theme::global_mut(cx));
+    if *active != family {
+      *active = family;
+      Theme::sync_base(cx);
+      window.refresh();
     }
-    Theme::sync_base(cx);
-    window.refresh();
-  }
-
-  fn preview_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-    let Some(path) = self.state.read(cx).selected_index() else {
-      return;
-    };
-    let Some(name) = self.name_at(path) else {
-      return;
-    };
-    if self.previewed.as_deref() == Some(name.as_str()) {
-      return;
-    }
-    self.previewed = Some(name.clone());
-    Self::preview(self.slot, &name, window, cx);
   }
 
   fn schedule_preview(&mut self, cx: &Context<Self>) {
     self.preview_task = Some(cx.spawn(async move |this, cx| {
       cx.background_executor().timer(PREVIEW_DEBOUNCE).await;
-      let _ = this.update_in(cx, Self::preview_selected);
+      let _ = this.update_in(cx, |this, window, cx| {
+        if this.saved.is_some()
+          && let Some(index) = this.state.read(cx).selected_index()
+          && let Some(choice) = this.choices.get(index.row)
+        {
+          this.apply(choice.family.clone(), window, cx);
+        }
+      });
     }));
   }
 
-  fn on_query_change(&mut self, query: &str, _: &mut Window, cx: &mut Context<Self>) {
-    self.query = query.to_string();
-    cx.notify();
-  }
-
   fn confirm(&mut self, path: IndexPath, window: &mut Window, cx: &mut Context<Self>) {
-    let Some(name) = self.name_at(path) else {
+    let Some(choice) = self.choices.get(path.row) else {
       return;
     };
-    self.outcome = Outcome::Committed;
-    self.preview_task = None;
-    self.previewed = Some(name.clone());
-    Self::preview(self.slot, &name, window, cx);
-    let slot = self.slot;
-    SettingsStore::update(cx, |settings| match slot {
-      FontSlot::Ui => settings.font.ui = Some(name),
-      FontSlot::Code => settings.font.code = Some(name),
+    self.saved = None;
+    self.apply(choice.family.clone(), window, cx);
+    let name = choice.family.as_ref().map(ToString::to_string);
+    SettingsStore::update(cx, |settings| match self.slot {
+      FontSlot::Ui => settings.font.ui = name,
+      FontSlot::Code => settings.font.code = name,
     });
     self.close(window, cx);
   }
@@ -189,139 +174,69 @@ impl FontPicker {
     self.finish(window, cx);
     cx.emit(FontPickerEvent::Close);
   }
-
-  #[cfg(test)]
-  fn names(&self) -> &[String] {
-    &self.names
-  }
-
-  #[cfg(test)]
-  fn preview_name(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-    self.previewed = Some(name.to_owned());
-    Self::preview(self.slot, name, window, cx);
-  }
-}
-
-fn current_name(slot: FontSlot, cx: &App) -> SharedString {
-  let theme = Theme::global(cx);
-  match slot {
-    FontSlot::Ui => theme.font_family.clone(),
-    FontSlot::Code => theme.mono_font_family.clone(),
-  }
 }
 
 impl Render for FontPicker {
   fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-    if self.needs_initial_selection {
-      self.needs_initial_selection = false;
-      let current = current_name(self.slot, cx);
-      let names = self.filtered();
-      if let Some(row) = names.iter().position(|name| *name == current.as_ref()) {
-        select_row_in_view(&self.state, row, names.len(), window);
-      }
-    }
     let palette = cx.global::<ActivePalette>().0;
-    let this = cx.entity().downgrade();
-    let on_query = this.clone();
-    let on_confirm = this.clone();
-    let on_cancel = this;
-    let items: Vec<CommandItem> = self
-      .filtered()
+    let on_select = cx.entity().downgrade();
+    let on_confirm = on_select.clone();
+    let items = self
+      .choices
       .iter()
-      .map(|name| CommandItem::new().label((*name).to_owned()))
-      .collect();
-    let command = Command::new(&self.state)
-      .filterable(false)
-      .placeholder(self.slot.placeholder())
-      .max_h(px(440.))
-      .bordered(false)
-      .w_full()
-      .bg(hsla(palette.sidebar))
-      .text_size(px(13.))
-      .on_query(move |query, window, cx| {
-        let query = query.to_string();
-        let _ = on_query.update(cx, |this, cx| this.on_query_change(&query, window, cx));
+      .enumerate()
+      .map(|(row, choice)| CommandItem::new().label(choice.label.clone()).checked(row == self.current));
+    let command = picker_command(&self.state, self.slot.placeholder(), &palette)
+      .on_select(move |_, _, cx| {
+        let _ = on_select.update(cx, |this, cx| this.schedule_preview(cx));
       })
       .on_confirm(move |index, window, cx| {
         let _ = on_confirm.update(cx, |this, cx| this.confirm(index, window, cx));
       })
-      .on_cancel(move |window, cx| {
-        let _ = on_cancel.update(cx, |this, cx| this.close(window, cx));
-      })
-      .group(CommandGroup::new().items(items));
-    div()
-      .id("font-picker-backdrop")
-      .absolute()
-      .inset_0()
-      .flex()
-      .justify_center()
-      .items_start()
-      .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.close(window, cx)))
-      .child(
-        div()
-          .key_context("Dialog")
-          .occlude()
-          .mt(px(60.))
-          .w(px(500.))
-          .overflow_hidden()
-          .bg(hsla(palette.sidebar))
-          .border_1()
-          .border_color(overlay_border(&palette))
-          .rounded_lg()
-          .shadow_lg()
-          .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-          .capture_action(cx.listener(|this, _: &SelectUp, _, cx| this.schedule_preview(cx)))
-          .capture_action(cx.listener(|this, _: &SelectDown, _, cx| this.schedule_preview(cx)))
-          .capture_action(cx.listener(|this, _: &Cancel, window, cx| this.close(window, cx)))
-          .child(command),
-      )
+      .items(items);
+    let command = render_picker(command, &self.state, Some(IndexPath::new(self.current)), window, cx);
+    overlay_frame(
+      "font-picker-backdrop",
+      &palette,
+      cx.listener(|this, _, window, cx| this.close(window, cx)),
+      move |panel| panel.child(command),
+    )
+    .capture_action(cx.listener(|this, _: &Cancel, window, cx| this.close(window, cx)))
   }
 }
 
 #[cfg(test)]
 mod tests {
   use gpui_kit::TestAppContext;
-  use gpui_kit::component::IndexPath;
   use gpui_kit::component::theme::Theme;
-
   use openit_core::settings::Settings;
 
-  use crate::settings::{AppSettings, SettingsStore};
+  use super::{AppSettings, FontPicker, FontSlot, PREVIEW_DEBOUNCE, SettingsStore};
   use crate::theme::ThemeDirs;
-
-  use super::{FontPicker, FontSlot};
 
   fn init_app(cx: &TestAppContext) {
     cx.update(|cx| {
       gpui_kit::init(cx);
-      cx.set_global(AppSettings(Settings::default()));
+      let mut settings = Settings::default();
+      settings.font.ui = Some("KeepUi".into());
+      settings.font.code = Some("KeepCode".into());
+      cx.set_global(AppSettings(settings));
       cx.set_global(SettingsStore::new(None));
       cx.set_global(ThemeDirs::default());
       crate::theme::init(cx);
     });
   }
 
-  fn set_saved_fonts(ui: &str, code: &str, cx: &TestAppContext) {
-    cx.update(|cx| {
-      SettingsStore::update(cx, |settings| {
-        settings.font.ui = Some(ui.to_owned());
-        settings.font.code = Some(code.to_owned());
-      });
-    });
-  }
-
-  /// The test platform's text system lists no families, so the tests supply them.
   fn families() -> Vec<String> {
-    vec!["Alpha Sans".to_owned(), "Beta Mono".to_owned(), "Gamma Serif".to_owned()]
+    vec!["Alpha Sans".into(), "Beta Mono".into(), "Gamma Serif".into()]
   }
 
   #[gpui_kit::test]
   fn ui_font_enter_writes_ui_only(cx: &mut TestAppContext) {
     init_app(cx);
-    set_saved_fonts("KeepUi", "KeepCode", cx);
-    let (picker, cx) = cx.add_window_view(|window, cx| FontPicker::with_names(FontSlot::Ui, families(), window, cx));
-
-    cx.update(|window, cx| picker.update(cx, |picker, cx| picker.confirm(IndexPath::new(0), window, cx)));
+    let (_picker, cx) = cx.add_window_view(|window, cx| FontPicker::with_names(FontSlot::Ui, families(), window, cx));
+    cx.simulate_input("Alpha");
+    cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     cx.update(|_, cx| {
       let font = &cx.global::<AppSettings>().0.font;
@@ -333,79 +248,73 @@ mod tests {
   #[gpui_kit::test]
   fn code_font_enter_writes_code_only(cx: &mut TestAppContext) {
     init_app(cx);
-    set_saved_fonts("KeepUi", "KeepCode", cx);
-    let (picker, cx) = cx.add_window_view(|window, cx| FontPicker::with_names(FontSlot::Code, families(), window, cx));
-
-    cx.update(|window, cx| picker.update(cx, |picker, cx| picker.confirm(IndexPath::new(0), window, cx)));
+    let (_picker, cx) = cx.add_window_view(|window, cx| FontPicker::with_names(FontSlot::Code, families(), window, cx));
+    cx.simulate_input("Beta");
+    cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     cx.update(|_, cx| {
       let font = &cx.global::<AppSettings>().0.font;
       assert_eq!(font.ui.as_deref(), Some("KeepUi"));
-      assert_eq!(font.code.as_deref(), Some("Alpha Sans"));
+      assert_eq!(font.code.as_deref(), Some("Beta Mono"));
     });
   }
 
   #[gpui_kit::test]
-  fn moving_the_highlight_previews_the_matching_field_and_escape_restores_the_pair(cx: &mut TestAppContext) {
+  fn system_default_clears_only_the_selected_slot(cx: &mut TestAppContext) {
     init_app(cx);
     let (picker, cx) = cx.add_window_view(|window, cx| FontPicker::with_names(FontSlot::Ui, families(), window, cx));
-    let names = picker.read_with(cx, |picker, _| picker.names().to_vec());
-    let (saved_ui, saved_code) = cx.update(|_, cx| {
-      let theme = Theme::global(cx);
-      (theme.font_family.clone(), theme.mono_font_family.clone())
-    });
-    let preview = names
-      .iter()
-      .find(|name| *name != saved_ui.as_ref())
-      .cloned()
-      .or_else(|| names.first().cloned())
-      .expect("the test list has families");
-
-    cx.update(|window, cx| picker.update(cx, |picker, cx| picker.preview_name(&preview, window, cx)));
-    cx.update(|_, cx| {
-      let theme = Theme::global(cx);
-      assert_eq!(theme.font_family.as_ref(), preview.as_str());
-      assert_eq!(theme.mono_font_family, saved_code);
+    cx.run_until_parked();
+    picker.read_with(cx, |picker, cx| {
+      let row = picker.state.read(cx).selected_index().unwrap().row;
       assert_eq!(
-        gpui_kit::base::Theme::global(cx).tokens.typography.sans.as_ref(),
-        preview.as_str(),
+        picker.choices[row].family.as_deref(),
+        Some("KeepUi"),
+        "missing family stays current"
       );
     });
-
-    cx.update(|window, cx| picker.update(cx, |picker, cx| picker.close(window, cx)));
+    cx.simulate_input("System Default");
+    cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     cx.update(|_, cx| {
-      let theme = Theme::global(cx);
-      assert_eq!(theme.font_family, saved_ui);
-      assert_eq!(theme.mono_font_family, saved_code);
-      assert_eq!(
-        gpui_kit::base::Theme::global(cx).tokens.typography.sans.as_ref(),
-        saved_ui.as_ref(),
-      );
+      let font = &cx.global::<AppSettings>().0.font;
+      assert_eq!(font.ui, None);
+      assert_eq!(font.code.as_deref(), Some("KeepCode"));
+      assert_eq!(Theme::global(cx).font_family, Theme::default().font_family);
+    });
+  }
+
+  #[gpui_kit::test]
+  fn typing_and_arrows_preview_fonts_and_escape_restores_the_family(cx: &mut TestAppContext) {
+    init_app(cx);
+    let (_picker, cx) = cx.add_window_view(|window, cx| FontPicker::with_names(FontSlot::Ui, families(), window, cx));
+    cx.simulate_input("a");
+    cx.simulate_keystrokes("down");
+    cx.executor().advance_clock(PREVIEW_DEBOUNCE);
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+      assert_eq!(Theme::global(cx).font_family.as_ref(), "Alpha Sans");
+      assert_eq!(gpui_kit::base::Theme::global(cx).tokens.typography.sans.as_ref(), "Alpha Sans");
+      assert_eq!(Theme::global(cx).mono_font_family.as_ref(), "KeepCode");
+    });
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+      assert_eq!(Theme::global(cx).font_family.as_ref(), "KeepUi");
+      assert_eq!(gpui_kit::base::Theme::global(cx).tokens.typography.sans.as_ref(), "KeepUi");
     });
   }
 
   #[gpui_kit::test]
   fn code_highlight_previews_mono_only(cx: &mut TestAppContext) {
     init_app(cx);
-    let (picker, cx) = cx.add_window_view(|window, cx| FontPicker::with_names(FontSlot::Code, families(), window, cx));
-    let names = picker.read_with(cx, |picker, _| picker.names().to_vec());
-    let (saved_ui, saved_code) = cx.update(|_, cx| {
-      let theme = Theme::global(cx);
-      (theme.font_family.clone(), theme.mono_font_family.clone())
-    });
-    let preview = names
-      .iter()
-      .find(|name| *name != saved_code.as_ref())
-      .cloned()
-      .or_else(|| names.first().cloned())
-      .expect("the test list has families");
-
-    cx.update(|window, cx| picker.update(cx, |picker, cx| picker.preview_name(&preview, window, cx)));
+    let (_picker, cx) = cx.add_window_view(|window, cx| FontPicker::with_names(FontSlot::Code, families(), window, cx));
+    cx.simulate_input("Beta");
+    cx.executor().advance_clock(PREVIEW_DEBOUNCE);
+    cx.run_until_parked();
     cx.update(|_, cx| {
-      let theme = Theme::global(cx);
-      assert_eq!(theme.font_family, saved_ui);
-      assert_eq!(theme.mono_font_family.as_ref(), preview.as_str());
+      assert_eq!(Theme::global(cx).font_family.as_ref(), "KeepUi");
+      assert_eq!(Theme::global(cx).mono_font_family.as_ref(), "Beta Mono");
+      assert_eq!(cx.global::<AppSettings>().0.font.code.as_deref(), Some("KeepCode"));
     });
   }
 }

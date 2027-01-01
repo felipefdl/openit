@@ -17,7 +17,7 @@ This document is the human-readable contract. Machine configuration lives in:
 | Field | Value |
 |-------|-------|
 | Edition | 2024 |
-| MSRV | 1.100 through `rust-version` in the workspace |
+| MSRV | 1.101 through `rust-version` in the workspace |
 | Workspace | Virtual root `Cargo.toml`, resolver `"3"` |
 | Layout | `crates/core` for the document library and `crates/app` for the GPUI application |
 | Format | `cargo fmt --all` against `rustfmt.toml` |
@@ -103,13 +103,13 @@ opt-level = 2
 debug = false
 
 # GPUI's layout and text pipeline is unusable at opt-level 0 even in dev.
-[profile.dev.package.gpui-pre]
+[profile.dev.package.gpui]
 opt-level = 3
 
-[profile.dev.package.gpui-pre-platform]
+[profile.dev.package.gpui_platform]
 opt-level = 3
 
-[profile.dev.package.gpui-pre-macros]
+[profile.dev.package.gpui-macros]
 opt-level = 3
 
 # Full debug info on demand: `cargo build --profile debugging`.

@@ -19,9 +19,9 @@ pub fn apply_external_paths(paths: &ExternalPaths, cx: &mut App) {
   .detach();
 }
 
-/// Thin accent ring inside the window edge while external paths hover.
+/// Use the focus ring so the drop target stands out against both chrome and content.
 pub fn external_paths_ring(style: StyleRefinement, cx: &App) -> StyleRefinement {
-  style.border_1().border_color(cx.theme().accent)
+  style.border_2().border_color(cx.theme().ring)
 }
 
 #[allow(

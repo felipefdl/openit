@@ -32,7 +32,17 @@ impl Transform {
 
   /// Whether the image is shown as decoded.
   pub const fn is_identity(self) -> bool {
-    self.quarter_turns == 0 && !self.flip_h && !self.flip_v
+    self.same_orientation(Self::IDENTITY)
+  }
+
+  /// Flipping both axes is the same as turning the image halfway around.
+  pub const fn same_orientation(self, other: Self) -> bool {
+    let turns = self.quarter_turns.wrapping_sub(other.quarter_turns) % 4;
+    match turns {
+      0 => self.flip_h == other.flip_h && self.flip_v == other.flip_v,
+      2 => self.flip_h != other.flip_h && self.flip_v != other.flip_v,
+      _ => false,
+    }
   }
 
   /// One more quarter turn clockwise.
@@ -86,7 +96,7 @@ pub struct Decoded {
 }
 
 /// A format `export` can write.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OutputFormat {
   /// PNG.
   Png,
@@ -175,27 +185,79 @@ pub struct ExportOptions {
 
 /// Decode one still image, applying EXIF orientation.
 pub fn decode_still(bytes: &[u8], format: ImageFormat) -> Result<Decoded, Error> {
+  decode_with_metadata(bytes, format).map(|(decoded, _)| decoded)
+}
+
+fn decode_with_metadata(bytes: &[u8], format: ImageFormat) -> Result<(Decoded, Option<Vec<u8>>), Error> {
   let raster = format.raster().ok_or_else(|| unsupported(format))?;
   let mut reader = image::ImageReader::with_format(Cursor::new(bytes), raster);
   reader.limits(decode_limits());
   let mut decoder = reader.into_decoder().map_err(|error| pixel_error(&error))?;
-  let orientation = decoder.orientation().map_err(|error| pixel_error(&error))?;
+  let mut exif = decoder.exif_metadata().map_err(|error| pixel_error(&error))?;
+  let orientation = if let Some(chunk) = &mut exif {
+    detach_exif_thumbnail(chunk);
+    image::metadata::Orientation::remove_from_exif_chunk(chunk).unwrap_or(image::metadata::Orientation::NoTransforms)
+  } else {
+    decoder.orientation().map_err(|error| pixel_error(&error))?
+  };
   let icc = decoder.icc_profile().map_err(|error| pixel_error(&error))?;
   let has_alpha = decoder.color_type().has_alpha();
   let mut image = image::DynamicImage::from_decoder(decoder).map_err(|error| pixel_error(&error))?;
   image.apply_orientation(orientation);
-  Ok(Decoded { image, icc, has_alpha })
+  Ok((Decoded { image, icc, has_alpha }, exif))
+}
+
+/// EXIF's first TIFF directory ends with a four-byte link to the optional
+/// thumbnail. Leave all other offsets intact, including manufacturer data.
+fn detach_exif_thumbnail(chunk: &mut [u8]) {
+  let (offset, little) = match chunk {
+    [b'I', b'I', 42, 0, a, b, c, d, ..] => (u32::from_le_bytes([*a, *b, *c, *d]), true),
+    [b'M', b'M', 0, 42, a, b, c, d, ..] => (u32::from_be_bytes([*a, *b, *c, *d]), false),
+    _ => return,
+  };
+  let Ok(offset) = usize::try_from(offset) else {
+    return;
+  };
+  if offset < 8 {
+    return;
+  }
+  let Some([a, b, entries @ ..]) = chunk.get_mut(offset..) else {
+    return;
+  };
+  let count = if little {
+    u16::from_le_bytes([*a, *b])
+  } else {
+    u16::from_be_bytes([*a, *b])
+  };
+  let end = usize::from(count) * 12;
+  if let Some(link) = entries.get_mut(end..end + 4) {
+    link.fill(0);
+  }
+}
+
+/// Display frames and the source properties used by the export dialog.
+pub struct DecodedFrames {
+  /// Decoded RGBA pixels, in playback order.
+  pub frames: Vec<image::Frame>,
+  /// The decoder color type carries alpha.
+  pub has_alpha: bool,
+  /// An embedded profile can be preserved during export.
+  pub has_icc: bool,
 }
 
 /// Decode every frame, stopping once `max_pixels` have been collected.
-/// Still formats yield one frame. The bool is the decoder color type's alpha, not a pixel scan.
-pub fn decode_frames(bytes: &[u8], format: ImageFormat, max_pixels: u64) -> Result<(Vec<image::Frame>, bool), Error> {
+/// Still formats yield one frame.
+pub fn decode_frames(bytes: &[u8], format: ImageFormat, max_pixels: u64) -> Result<DecodedFrames, Error> {
   match format {
     ImageFormat::Gif => {
       let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).map_err(|error| pixel_error(&error))?;
       decoder.set_limits(decode_limits()).map_err(|error| pixel_error(&error))?;
       let has_alpha = decoder.color_type().has_alpha();
-      Ok((collect_frames(decoder, max_pixels)?, has_alpha))
+      Ok(DecodedFrames {
+        frames: collect_frames(decoder, max_pixels)?,
+        has_alpha,
+        has_icc: false,
+      })
     },
     ImageFormat::WebP => {
       let mut decoder =
@@ -203,7 +265,12 @@ pub fn decode_frames(bytes: &[u8], format: ImageFormat, max_pixels: u64) -> Resu
       decoder.set_limits(decode_limits()).map_err(|error| pixel_error(&error))?;
       let has_alpha = decoder.color_type().has_alpha();
       if decoder.has_animation() {
-        Ok((collect_frames(decoder, max_pixels)?, has_alpha))
+        let has_icc = decoder.icc_profile().map_err(|error| pixel_error(&error))?.is_some();
+        Ok(DecodedFrames {
+          frames: collect_frames(decoder, max_pixels)?,
+          has_alpha,
+          has_icc,
+        })
       } else {
         still_frame(bytes, format)
       }
@@ -213,8 +280,13 @@ pub fn decode_frames(bytes: &[u8], format: ImageFormat, max_pixels: u64) -> Resu
       decoder.set_limits(decode_limits()).map_err(|error| pixel_error(&error))?;
       let has_alpha = decoder.color_type().has_alpha();
       if decoder.is_apng().map_err(|error| pixel_error(&error))? {
+        let has_icc = decoder.icc_profile().map_err(|error| pixel_error(&error))?.is_some();
         let apng = decoder.apng().map_err(|error| pixel_error(&error))?;
-        Ok((collect_frames(apng, max_pixels)?, has_alpha))
+        Ok(DecodedFrames {
+          frames: collect_frames(apng, max_pixels)?,
+          has_alpha,
+          has_icc,
+        })
       } else {
         still_frame(bytes, format)
       }
@@ -270,13 +342,15 @@ pub fn output_size(source: (u32, u32), options: &ExportOptions) -> (u32, u32) {
 /// Resize, composite, and encode one image for export.
 pub fn export(source: &Decoded, options: &ExportOptions) -> Result<Vec<u8>, Error> {
   let (width, height) = output_size((source.image.width(), source.image.height()), options);
-  let resized = if (source.image.width(), source.image.height()) == (width, height) {
-    source.image.clone()
+  let resized;
+  let image = if (source.image.width(), source.image.height()) == (width, height) {
+    &source.image
   } else {
-    source.image.resize_exact(width, height, image::imageops::FilterType::Lanczos3)
+    resized = source.image.resize_exact(width, height, image::imageops::FilterType::Lanczos3);
+    &resized
   };
   let icc = options.keep_icc.then(|| source.icc.clone()).flatten();
-  encode(&resized, options.format, options.background, icc)
+  encode(image, options.format, options.background, icc, None)
 }
 
 /// Read clipboard image bytes and return them as PNG with their size. Bytes
@@ -302,16 +376,90 @@ pub fn to_png(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), Error> {
   }
   let decoded = decode_still(bytes, format)?;
   let (width, height) = (decoded.image.width(), decoded.image.height());
-  let png = encode(&decoded.image, OutputFormat::Png, Background::Transparent, None)?;
+  let png = encode(&decoded.image, OutputFormat::Png, Background::Transparent, None, None)?;
   Ok((png, width, height))
 }
+
+/// Refuse a rewrite when the encoder cannot preserve the source's frames or metadata.
+/// Inspect the container, not the number of frames retained for display.
+pub fn check_save_in_place(bytes: &[u8], format: ImageFormat) -> Result<(), Error> {
+  let reason = match format {
+    ImageFormat::Png => {
+      let decoder = image::codecs::png::PngDecoder::new(Cursor::new(bytes)).map_err(|error| pixel_error(&error))?;
+      decoder
+        .is_apng()
+        .map_err(|error| pixel_error(&error))?
+        .then_some("Saving would flatten this animated PNG")
+    },
+    ImageFormat::WebP => {
+      let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).map_err(|error| pixel_error(&error))?;
+      decoder.has_animation().then_some("Saving would flatten this animated WebP")
+    },
+    ImageFormat::Tiff => {
+      let plain = plain_tiff(bytes).map_err(|error| Error::Format {
+        reason: format!("Could not check TIFF metadata: {error}. Use Export"),
+      })?;
+      (!plain).then_some("Saving would remove TIFF metadata or pages")
+    },
+    ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::Bmp | ImageFormat::Tga => None,
+    ImageFormat::Ico | ImageFormat::Pnm | ImageFormat::Svg => return Err(unsupported(format)),
+  };
+  reason.map_or(Ok(()), |reason| Err(Error::Format { reason: format!("{reason}. Use Export") }))
+}
+
+/// Only pixel layout, the applied orientation, the encoder's default resolution
+/// and ICC survive a TIFF rewrite. Check directory entries without reading payloads.
+fn plain_tiff(bytes: &[u8]) -> tiff::TiffResult<bool> {
+  use tiff::decoder::ifd::Value;
+  use tiff::tags::Tag;
+
+  let mut decoder = tiff::decoder::Decoder::new(Cursor::new(bytes))?;
+  let Some(offset) = decoder.ifd_pointer() else {
+    return Ok(false);
+  };
+  if decoder.more_images() {
+    return Ok(false);
+  }
+  let directory = decoder.read_directory(offset)?;
+  for (tag, _) in directory.iter() {
+    match tag {
+      Tag::ImageWidth
+      | Tag::ImageLength
+      | Tag::BitsPerSample
+      | Tag::Compression
+      | Tag::PhotometricInterpretation
+      | Tag::StripOffsets
+      | Tag::Orientation
+      | Tag::SamplesPerPixel
+      | Tag::RowsPerStrip
+      | Tag::StripByteCounts
+      | Tag::PlanarConfiguration
+      | Tag::Predictor
+      | Tag::TileWidth
+      | Tag::TileLength
+      | Tag::TileOffsets
+      | Tag::TileByteCounts
+      | Tag::ExtraSamples
+      | Tag::SampleFormat
+      | Tag::IccProfile
+      | Tag::FillOrder
+      | Tag::ColorMap
+      | Tag::JPEGTables
+      | Tag::ChromaSubsampling
+      | Tag::ChromaPositioning => {},
+      Tag::ResolutionUnit if decoder.get_tag(tag)?.into_u16()? == 1 => {},
+      Tag::XResolution | Tag::YResolution if matches!(decoder.get_tag(tag)?, Value::Rational(1, 1)) => {},
+      _ => return Ok(false),
+    }
+  }
+  Ok(true)
+}
+
 /// Re-encode a document in its own format with `transform` baked in.
 pub fn encode_in_place(bytes: &[u8], format: ImageFormat, transform: Transform) -> Result<Vec<u8>, Error> {
-  if !format.can_save_in_place() {
-    return Err(unsupported(format));
-  }
+  check_save_in_place(bytes, format)?;
   if format == ImageFormat::Gif {
-    let (frames, _) = decode_frames(bytes, format, u64::MAX)?;
+    let frames = decode_frames(bytes, format, u64::MAX)?.frames;
     let mut out = Vec::new();
     {
       let mut encoder = image::codecs::gif::GifEncoder::new(&mut out);
@@ -330,7 +478,7 @@ pub fn encode_in_place(bytes: &[u8], format: ImageFormat, transform: Transform) 
     return Ok(out);
   }
 
-  let decoded = decode_still(bytes, format)?;
+  let (decoded, exif) = decode_with_metadata(bytes, format)?;
   let rotated = transformed(decoded.image, transform);
   if format == ImageFormat::Tga {
     let mut out = Vec::new();
@@ -347,6 +495,7 @@ pub fn encode_in_place(bytes: &[u8], format: ImageFormat, transform: Transform) 
   }
   let output = match format {
     ImageFormat::Jpeg => OutputFormat::Jpeg { quality: 92 },
+    ImageFormat::WebP => OutputFormat::WebP,
     ImageFormat::Bmp => OutputFormat::Bmp,
     ImageFormat::Tiff => OutputFormat::Tiff,
     _ => OutputFormat::Png,
@@ -356,7 +505,7 @@ pub fn encode_in_place(bytes: &[u8], format: ImageFormat, transform: Transform) 
   } else {
     Background::White
   };
-  encode(&rotated, output, background, decoded.icc)
+  encode(&rotated, output, background, decoded.icc, exif)
 }
 
 /// Encode one buffer, compositing when the target cannot store transparency.
@@ -365,6 +514,7 @@ fn encode(
   format: OutputFormat,
   background: Background,
   icc: Option<Vec<u8>>,
+  exif: Option<Vec<u8>>,
 ) -> Result<Vec<u8>, Error> {
   let opaque = background != Background::Transparent || !format.supports_alpha();
   let composited = if opaque {
@@ -387,21 +537,21 @@ fn encode(
   match format {
     OutputFormat::Png => {
       let mut encoder = image::codecs::png::PngEncoder::new(&mut out);
-      set_icc(&mut encoder, icc);
+      set_metadata(&mut encoder, icc, exif)?;
       encoder
         .write_image(bytes, width, height, color)
         .map_err(|error| pixel_error(&error))?;
     },
     OutputFormat::Jpeg { quality } => {
       let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100));
-      set_icc(&mut encoder, icc);
+      set_metadata(&mut encoder, icc, exif)?;
       encoder
         .write_image(bytes, width, height, color)
         .map_err(|error| pixel_error(&error))?;
     },
     OutputFormat::WebP => {
       let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut out);
-      set_icc(&mut encoder, icc);
+      set_metadata(&mut encoder, icc, exif)?;
       encoder
         .write_image(bytes, width, height, color)
         .map_err(|error| pixel_error(&error))?;
@@ -413,7 +563,7 @@ fn encode(
     },
     OutputFormat::Tiff => {
       let mut encoder = image::codecs::tiff::TiffEncoder::new(Cursor::new(&mut out));
-      set_icc(&mut encoder, icc);
+      set_metadata(&mut encoder, icc, exif)?;
       encoder
         .write_image(bytes, width, height, color)
         .map_err(|error| pixel_error(&error))?;
@@ -447,19 +597,31 @@ fn composite(image: &image::DynamicImage, background: Background) -> image::RgbI
   out
 }
 
-/// Attach a color profile when the encoder supports one; a refusal is not fatal.
-fn set_icc<E: image::ImageEncoder>(encoder: &mut E, icc: Option<Vec<u8>>) {
-  if let Some(icc) = icc
-    && let Err(error) = encoder.set_icc_profile(icc)
-  {
-    tracing::debug!(%error, "encoder kept no color profile");
+fn set_metadata(
+  encoder: &mut impl image::ImageEncoder,
+  icc: Option<Vec<u8>>,
+  exif: Option<Vec<u8>>,
+) -> Result<(), Error> {
+  let metadata_error = |error: image::error::UnsupportedError| Error::Format {
+    reason: format!("Could not preserve image metadata: {error}. Use Export"),
+  };
+  if let Some(icc) = icc {
+    encoder.set_icc_profile(icc).map_err(metadata_error)?;
   }
+  if let Some(exif) = exif {
+    encoder.set_exif_metadata(exif).map_err(metadata_error)?;
+  }
+  Ok(())
 }
 
 /// One frame from a still image.
-fn still_frame(bytes: &[u8], format: ImageFormat) -> Result<(Vec<image::Frame>, bool), Error> {
+fn still_frame(bytes: &[u8], format: ImageFormat) -> Result<DecodedFrames, Error> {
   let decoded = decode_still(bytes, format)?;
-  Ok((vec![image::Frame::new(decoded.image.into_rgba8())], decoded.has_alpha))
+  Ok(DecodedFrames {
+    frames: vec![image::Frame::new(decoded.image.into_rgba8())],
+    has_alpha: decoded.has_alpha,
+    has_icc: decoded.icc.is_some(),
+  })
 }
 
 /// Collect animation frames within a pixel budget.
@@ -562,11 +724,11 @@ mod tests {
     let transparent = png_of(&image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 0, 0])));
 
     let decoded = super::decode_still(&transparent, ImageFormat::Png).unwrap();
-    let (frames, has_alpha) = decode_frames(&transparent, ImageFormat::Png, 1024 * 1024).unwrap();
+    let frames = decode_frames(&transparent, ImageFormat::Png, 1024 * 1024).unwrap();
 
     assert!(decoded.has_alpha);
-    assert!(has_alpha);
-    assert_eq!(frames.len(), 1);
+    assert!(frames.has_alpha);
+    assert_eq!(frames.frames.len(), 1);
   }
 
   #[test]
@@ -593,6 +755,82 @@ mod tests {
 
     assert!(matches!(error, crate::error::Error::Format { .. }), "got {error:?}");
     assert!(error.to_string().contains("ICO"));
+  }
+
+  #[test]
+  fn a_turn_keeps_camera_and_date_but_resets_exif_orientation() {
+    use image::{ImageDecoder as _, metadata::Orientation};
+
+    fn write(mut encoder: impl image::ImageEncoder, exif: &[u8]) {
+      encoder.set_exif_metadata(exif.to_vec()).unwrap();
+      encoder
+        .write_image(&[255, 0, 0, 0, 0, 255], 2, 1, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    }
+
+    // Little-endian IFD with Model, Orientation (6 = 90 degrees), and DateTime.
+    let exif = b"II\x2a\0\x08\0\0\0\x03\0\
+      \x10\x01\x02\0\x07\0\0\0\x32\0\0\0\
+      \x12\x01\x03\0\x01\0\0\0\x06\0\0\0\
+      \x32\x01\x02\0\x14\0\0\0\x39\0\0\0\
+      \x4d\0\0\0Camera\0\x32\x30\x32\x35:01:02 03:04:05\0\0\0\0\0\0\0";
+    let mut expected = exif.to_vec();
+    expected[46..50].fill(0);
+    assert_eq!(Orientation::remove_from_exif_chunk(&mut expected), Some(Orientation::Rotate90));
+    for format in [ImageFormat::Jpeg, ImageFormat::Png, ImageFormat::WebP] {
+      let mut source = Vec::new();
+      match format {
+        ImageFormat::Jpeg => write(image::codecs::jpeg::JpegEncoder::new(&mut source), exif),
+        ImageFormat::Png => write(image::codecs::png::PngEncoder::new(&mut source), exif),
+        _ => write(image::codecs::webp::WebPEncoder::new_lossless(&mut source), exif),
+      }
+      let out = encode_in_place(&source, format, Transform::IDENTITY.rotate_cw()).unwrap();
+      let mut decoder = image::ImageReader::with_format(Cursor::new(out), format.raster().unwrap())
+        .into_decoder()
+        .unwrap();
+      assert_eq!(decoder.exif_metadata().unwrap().as_ref(), Some(&expected), "{format:?}");
+      assert_eq!(decoder.orientation().unwrap(), Orientation::NoTransforms);
+      assert_eq!(decoder.dimensions(), (2, 1));
+    }
+  }
+
+  #[test]
+  fn even_a_single_frame_apng_cannot_be_flattened_in_place() {
+    let mut bytes = red_blue_png();
+    // One 2 x 1 animation frame, before the IDAT of the default image.
+    let controls = b"\0\0\0\x08acTL\0\0\0\x01\0\0\0\0\xb4\x2d\xe9\xa0\
+      \0\0\0\x1afcTL\0\0\0\0\0\0\0\x02\0\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\xc9\xde\x1a\x1f";
+    bytes.splice(33..33, controls.iter().copied());
+    assert!(decode_frames(&bytes, ImageFormat::Png, 100).is_ok());
+    let error = encode_in_place(&bytes, ImageFormat::Png, Transform::IDENTITY.rotate_cw()).unwrap_err();
+    assert!(error.to_string().contains("Export"));
+  }
+
+  #[test]
+  fn only_plain_single_page_tiffs_are_rewritten() {
+    use tiff::{
+      encoder::{TiffEncoder, colortype::RGB8},
+      tags::Tag,
+    };
+
+    for (camera, pages) in [(false, 1), (true, 1), (false, 2)] {
+      let mut source = Cursor::new(Vec::new());
+      let mut encoder = TiffEncoder::new(&mut source).unwrap();
+      for _ in 0..pages {
+        let mut image = encoder.new_image::<RGB8>(2, 1).unwrap();
+        if camera {
+          image.encoder().write_tag(Tag::Model, "Camera").unwrap();
+        }
+        image.write_data(&[255, 0, 0, 0, 0, 255]).unwrap();
+      }
+      let out = encode_in_place(source.get_ref(), ImageFormat::Tiff, Transform::IDENTITY.rotate_cw());
+      if camera || pages > 1 {
+        assert!(out.unwrap_err().to_string().contains("Export"));
+      } else {
+        let image = image::load_from_memory(&out.unwrap()).unwrap();
+        assert_eq!((image.width(), image.height()), (1, 2));
+      }
+    }
   }
 
   #[test]
@@ -700,7 +938,7 @@ mod tests {
 
     let out = encode_in_place(&bytes, ImageFormat::Gif, Transform::IDENTITY.rotate_cw()).unwrap();
 
-    let (frames, _) = decode_frames(&out, ImageFormat::Gif, 64 * 1024 * 1024).unwrap();
+    let frames = decode_frames(&out, ImageFormat::Gif, 64 * 1024 * 1024).unwrap().frames;
     assert_eq!(frames.len(), 3);
     assert_eq!(frames[0].buffer().dimensions(), (2, 4));
   }

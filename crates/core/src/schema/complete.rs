@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use jsonc_parser::ParseStringErrorKind;
 use jsonc_parser::errors::ParseErrorKind;
 use jsonc_parser::tokens::Token;
 use jsonc_parser::{Scanner, ScannerOptions};
@@ -401,7 +402,7 @@ const SCANNER_OPTIONS: ScannerOptions = ScannerOptions {
 
 fn locate(_family: JsonFamily, text: &str, offset: usize) -> Option<Cursor> {
   let offset = offset.min(text.len());
-  let mut walker = Walker { text, offset, stack: Vec::new() };
+  let mut walker = Walker { offset, stack: Vec::new() };
   let mut scanner = Scanner::new(text, &SCANNER_OPTIONS);
   loop {
     match scanner.scan() {
@@ -418,13 +419,12 @@ fn locate(_family: JsonFamily, text: &str, offset: usize) -> Option<Cursor> {
         }
       },
       Ok(None) => return walker.cursor_at_gap(),
-      Err(error) => return walker.take_error(error.kind(), error.range().start),
+      Err(error) => return walker.take_error(error.kind(), scanner.token_start(), error.range().start),
     }
   }
 }
 
-struct Walker<'a> {
-  text: &'a str,
+struct Walker {
   offset: usize,
   stack: Vec<Frame>,
 }
@@ -451,7 +451,7 @@ enum Expect {
   AfterValue,
 }
 
-impl Walker<'_> {
+impl Walker {
   fn take_token(&mut self, token: Token<'_>, range: SourceRange) -> Option<Cursor> {
     if matches!(token, Token::CommentLine(_) | Token::CommentBlock(_)) {
       return None;
@@ -463,13 +463,16 @@ impl Walker<'_> {
     None
   }
 
-  fn take_error(&self, kind: &ParseErrorKind, start: usize) -> Option<Cursor> {
-    let unterminated = matches!(
-      kind,
-      ParseErrorKind::String(jsonc_parser::ParseStringErrorKind::UnterminatedStringLiteral)
-    );
-    if !unterminated || start >= self.offset {
-      return self.cursor_at_gap();
+  /// A string left open ends at its line break, so a caret still inside it
+  /// completes from `start`, the opening quote. Past that break the structure
+  /// is unknown.
+  fn take_error(&self, kind: &ParseErrorKind, start: usize, at: usize) -> Option<Cursor> {
+    match kind {
+      ParseErrorKind::String(ParseStringErrorKind::UnexpectedControlCharacter) if at < self.offset => return None,
+      ParseErrorKind::String(
+        ParseStringErrorKind::UnexpectedControlCharacter | ParseStringErrorKind::UnterminatedStringLiteral,
+      ) if start < self.offset => {},
+      _ => return self.cursor_at_gap(),
     }
     let replace = SourceRange { start, end: self.offset };
     match self.top_expect() {
@@ -487,11 +490,11 @@ impl Walker<'_> {
   fn cursor_in_token(&self, token: &Token<'_>, range: SourceRange) -> Option<Cursor> {
     match token {
       Token::String(_) | Token::Word(_) => match self.top_expect() {
-        Some(Expect::Key | Expect::Colon) => Some(self.property_cursor(self.clamp_to_caret(range))),
+        Some(Expect::Key | Expect::Colon) => Some(self.property_cursor(range)),
         Some(Expect::Value) => Some(Cursor {
           path: self.value_path(),
           slot: Slot::Value,
-          replace: self.clamp_to_caret(range),
+          replace: range,
           object_start: None,
         }),
         Some(Expect::AfterValue) | None => None,
@@ -518,20 +521,6 @@ impl Walker<'_> {
         _ => None,
       },
       _ => self.cursor_at_gap(),
-    }
-  }
-
-  /// A string token that swallowed a newline (an unterminated `"` followed by
-  /// the next line) only replaces up to the caret, so the next line stays. A
-  /// token on one line is replaced whole.
-  fn clamp_to_caret(&self, range: SourceRange) -> SourceRange {
-    let spans_newline = self.text.get(range.start..range.end).is_some_and(|slice| slice.contains('\n'));
-    if !spans_newline {
-      return range;
-    }
-    SourceRange {
-      start: range.start,
-      end: range.end.min(self.offset.max(range.start)),
     }
   }
 

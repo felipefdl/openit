@@ -4,6 +4,8 @@
   reason = "gpui-kit action macro omits Eq from its generated unit structs"
 )]
 
+use std::path::PathBuf;
+
 use gpui_kit::{Action, actions};
 use openit_core::settings::{DiffLayout, MarkdownPreviewWidth, ThemeMode};
 use serde::Serialize;
@@ -33,11 +35,21 @@ pub struct SetDiffLayout {
 pub struct SetImageBackground {
   pub background: crate::image_view::ImageBackground,
 }
+
+/// Open a file from the Open Recent list.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Action)]
+#[action(namespace = openit, no_json)]
+pub struct OpenRecent {
+  pub path: PathBuf,
+}
+
 actions!(
   openit,
   [
-    /// Write the current buffer to its path.
+    /// Write the current buffer to its path, asking for one when it has none.
     Save,
+    /// Write the current text document to a path the user picks.
+    SaveAs,
     /// Switch a Markdown document between Preview and Edit.
     ToggleMode,
     /// Show a text document's uncommitted git changes, or return to the document.
@@ -50,25 +62,59 @@ actions!(
     CodeFont,
     /// Pin the status bar visible, or let preview hide it again.
     ToggleAlwaysShowStatusBar,
+    /// Wrap long lines in code, or let them run past the window edge.
+    ToggleWrapCode,
+    /// Turn saving after an editing pause on or off.
+    ToggleAutosave,
+    /// Open the settings file.
+    OpenSettings,
     /// Show the file picker and open the chosen files, one window each.
     OpenFile,
+    /// Forget the files in the Open Recent list.
+    ClearRecent,
     /// Open the nearby-files picker.
     GoToFile,
+    /// Show the document's file in the system's file manager.
+    RevealFile,
     /// Open a new untitled document holding the clipboard text.
     NewFromClipboard,
     /// Close the current window, prompting before discarding unsaved changes.
     CloseWindow,
     /// Quit the application.
     Quit,
+    /// Show the application's name, version, and license.
+    About,
+    /// Open the online documentation.
+    OpenHelp,
+    /// Open the issue tracker.
+    ReportIssue,
+    /// Hide the application (macOS).
+    HideApp,
+    /// Hide every other application (macOS).
+    HideOthers,
+    /// Show every hidden application (macOS).
+    ShowAllApps,
+    /// Minimize the window.
+    MinimizeWindow,
+    /// Zoom the window to fill the screen, or back.
+    ZoomWindow,
+    /// Enter or leave full screen.
+    ToggleFullScreen,
+    /// Open the title row's menu (Windows and Linux).
+    OpenMenu,
+    /// Move the keyboard focus to the next control.
+    FocusNext,
+    /// Move the keyboard focus to the previous control.
+    FocusPrevious,
     /// Open the image export dialog.
     Export,
-    /// Scale the image up one step.
+    /// Enlarge the document one step.
     ZoomIn,
-    /// Scale the image down one step.
+    /// Shrink the document one step.
     ZoomOut,
-    /// Scale the image to fit the window.
+    /// Fit the image or page to the window; text returns to its normal size.
     ZoomToFit,
-    /// Show the image at one image pixel per screen pixel.
+    /// Show the image or page at its own size; text returns to its normal size.
     ActualSize,
     /// Move to the next image background.
     CycleBackground,
@@ -80,44 +126,52 @@ actions!(
     FlipHorizontal,
     /// Mirror the image top to bottom.
     FlipVertical,
-    /// Open the find bar in a PDF window.
+    /// Show the previous image in the folder, or pan left over a zoomed one.
+    ImageLeft,
+    /// Show the next image in the folder, or pan right over a zoomed one.
+    ImageRight,
+    /// Pan up over a zoomed image.
+    ImageUp,
+    /// Pan down over a zoomed image.
+    ImageDown,
+    /// Pause or resume an animated image.
+    ToggleAnimation,
+    /// Open the find bar.
     Find,
-    /// Step to the next search match.
+    /// Step to the next search match, or the next change in the diff.
     NextMatch,
-    /// Step to the previous search match.
+    /// Step to the previous search match, or the previous change in the diff.
     PreviousMatch,
     /// Replace the current editor search match and step to the next.
     ReplaceMatch,
     /// Replace every editor search match.
     ReplaceAllMatches,
-    /// Add the next occurrence of the editor selection as another selection.
-    SelectNextOccurrence,
+    /// Open the go-to-line prompt.
+    GoToLine,
+    /// Move to the next schema error.
+    NextProblem,
+    /// Move to the previous schema error.
+    PreviousProblem,
+    /// Open the list of headings.
+    GoToHeading,
     /// Open the go-to-page prompt.
     GoToPage,
-    /// Move down one page.
-    PageDown,
-    /// Move up one page.
-    PageUp,
-    /// Move to the first page.
-    FirstPage,
-    /// Move to the last page.
-    LastPage,
-    /// Scroll the Markdown preview up one step.
-    PreviewLineUp,
-    /// Scroll the Markdown preview down one step.
-    PreviewLineDown,
-    /// Scroll the Markdown preview up one screen.
-    PreviewPageUp,
-    /// Scroll the Markdown preview down one screen.
-    PreviewPageDown,
-    /// Scroll the Markdown preview to its start.
-    PreviewTop,
-    /// Scroll the Markdown preview to its end.
-    PreviewBottom,
-    /// Select every character of the PDF text layer.
-    SelectAll,
-    /// Copy the selected PDF text.
-    Copy,
+    /// Scroll a document being read up one step.
+    ScrollLineUp,
+    /// Scroll a document being read down one step.
+    ScrollLineDown,
+    /// Scroll a document being read up one screen.
+    ScrollPageUp,
+    /// Scroll a document being read down one screen.
+    ScrollPageDown,
+    /// Scroll a document being read to its start.
+    ScrollToTop,
+    /// Scroll a document being read to its end.
+    ScrollToBottom,
+    /// Scroll a page wider than the window to the left.
+    ScrollLeft,
+    /// Scroll a page wider than the window to the right.
+    ScrollRight,
     /// Convert the PDF to Markdown, or move through the Markdown views.
     ConvertToMarkdown,
     /// Show the PDF pages again.

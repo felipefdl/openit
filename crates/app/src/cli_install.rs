@@ -454,6 +454,7 @@ mod dialog {
           )
           .into_any_element(),
         div()
+          .children(crate::settings::warning(cx))
           .px_3()
           .pt_3()
           .text_xs()
@@ -496,30 +497,31 @@ mod dialog {
           .into_any_element(),
         self.footer(muted, cx),
       ];
-      overlay_frame(
-        "cli-install",
-        &palette,
-        |_, _, _| {},
-        move |panel| {
-          panel
-            .mt(px(0.))
-            .w_full()
-            .h_full()
-            .rounded_none()
-            .shadow_none()
-            .border_0()
-            .children(children)
-        },
+      crate::window::window_frame().size_full().child(
+        overlay_frame(
+          "cli-install",
+          &palette,
+          |_, _, _| {},
+          move |panel| {
+            panel
+              .mt(px(0.))
+              .w_full()
+              .h_full()
+              .rounded_none()
+              .shadow_none()
+              .border_0()
+              .children(children)
+          },
+        )
+        .size_full()
+        .track_focus(&self.focus)
+        .on_action(cx.listener(Self::close))
+        .on_key_down(|event, window, _| {
+          if event.keystroke.key == "escape" {
+            window.remove_window();
+          }
+        }),
       )
-      .size_full()
-      .key_context("Dialog")
-      .track_focus(&self.focus)
-      .on_action(cx.listener(Self::close))
-      .on_key_down(|event, window, _| {
-        if event.keystroke.key == "escape" {
-          window.remove_window();
-        }
-      })
     }
   }
 }

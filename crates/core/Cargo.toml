@@ -12,6 +12,7 @@ publish.workspace = true
 [dependencies]
 ropey.workspace = true
 image.workspace = true
+tiff.workspace = true
 serde.workspace = true
 url.workspace = true
 psl.workspace = true

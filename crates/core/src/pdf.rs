@@ -16,6 +16,9 @@ use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::peniko::ImageAlphaType;
 use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
 
+mod navigation;
+pub use navigation::{Destination, Link, LinkTarget, OutlineEntry};
+
 use crate::error::Error;
 
 /// Longest edge rendered for display, in device pixels. The same texture cap
@@ -162,6 +165,7 @@ pub enum PdfOpenError {
 pub struct PdfDocument {
   pdf: Pdf,
   pages: Vec<PageGeometry>,
+  navigation: navigation::Navigation,
 }
 
 impl std::fmt::Debug for PdfDocument {
@@ -214,7 +218,8 @@ pub fn open_pdf(bytes: Arc<Vec<u8>>, password: Option<&str>) -> Result<PdfDocume
       }
     })
     .collect();
-  Ok(PdfDocument { pdf, pages })
+  let navigation = navigation::Navigation::read(&pdf);
+  Ok(PdfDocument { pdf, pages, navigation })
 }
 
 /// One rasterized page or region: row-major straight-alpha RGBA, opaque
@@ -476,6 +481,16 @@ pub mod test_support {
   /// One Letter page per entry, each with one line of Helvetica text.
   #[must_use]
   pub fn tiny_pdf_pages(texts: &[&str]) -> Vec<u8> {
+    pages_at(texts, 692)
+  }
+
+  /// A repeated match near each page's bottom, where revealing it exposes the next page.
+  #[must_use]
+  pub fn bottom_text_pdf() -> Vec<u8> {
+    pages_at(&["alphabet"; 3], 28)
+  }
+
+  fn pages_at(texts: &[&str], y: u16) -> Vec<u8> {
     let kids: Vec<String> = (0..texts.len()).map(|i| format!("{} 0 R", 4 + 2 * i)).collect();
     let mut objects = vec![
       b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
@@ -483,7 +498,7 @@ pub mod test_support {
       b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
     ];
     for (index, text) in texts.iter().enumerate() {
-      let content = format!("BT /F1 24 Tf 72 692 Td ({text}) Tj ET");
+      let content = format!("BT /F1 24 Tf 72 {y} Td ({text}) Tj ET");
       objects.push(
         format!(
           "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
@@ -493,6 +508,43 @@ pub mod test_support {
         .into_bytes(),
       );
       objects.push(stream("", content.as_bytes()));
+    }
+    assemble(&objects)
+  }
+
+  /// Two pages with reversed box corners, a dangling name before a valid
+  /// contents link, a web link and a nested outline with a cycle.
+  #[must_use]
+  pub fn linked_pdf() -> Vec<u8> {
+    assemble(&[
+      b"<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R /Names << /Dests << /Names [(absent) 99 0 R (chapter) [4 0 R /FitH 600]] >> >> >>".to_vec(),
+      b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [612 792 0 0] /CropBox [612 792 0 0] >>".to_vec(),
+      b"<< /Type /Page /Parent 2 0 R /Annots [\
+        << /Subtype /Link /Rect [24 700 156 728] /Dest (chapter) >> \
+        << /Subtype /Link /Rect [24 640 156 668] /A << /S /URI /URI (https://example.org/read) >> >> \
+        << /Subtype /Link /Rect [24 580 156 608] /A << /S /URI /URI (file:///private) >> >>] >>".to_vec(),
+      b"<< /Type /Page /Parent 2 0 R /Annots [<< /Subtype /Link /Rect [24 640 156 668] /A << /S /GoTo /D [3 0 R /Fit] >> >>] >>".to_vec(),
+      b"<< /Type /Outlines /First 6 0 R /Last 6 0 R /Count 2 >>".to_vec(),
+      b"<< /Title (Contents) /Parent 5 0 R /Dest [3 0 R /Fit] /First 7 0 R /Last 7 0 R >>".to_vec(),
+      b"<< /Title <FEFF00430061006600E9> /Parent 6 0 R /A << /S /GoTo /D (chapter) >> /Next 7 0 R >>".to_vec(),
+    ])
+  }
+
+  #[cfg(test)]
+  pub(super) fn long_outline_pdf() -> Vec<u8> {
+    let mut objects = vec![
+      b"<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>".to_vec(),
+      b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>".to_vec(),
+      b"<< /Type /Page /Parent 2 0 R >>".to_vec(),
+      b"<< /Type /Outlines /First 5 0 R /Last 204 0 R /Count 200 >>".to_vec(),
+    ];
+    for index in 1..=200 {
+      let next = if index == 200 {
+        String::new()
+      } else {
+        format!("/Next {} 0 R", 5 + index)
+      };
+      objects.push(format!("<< /Title (Chapter {index}) /Parent 4 0 R /Dest [3 0 R /Fit] {next} >>").into_bytes());
     }
     assemble(&objects)
   }

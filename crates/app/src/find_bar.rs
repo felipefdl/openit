@@ -5,11 +5,14 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
 use gpui_kit::prelude::{FluentBuilder as _, InteractiveElement as _, StatefulInteractiveElement as _};
 use gpui_kit::{
-  AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement, Render, SharedString, Styled,
-  Subscription, Task, Window, div, px,
+  AppContext as _, Context, Entity, EventEmitter, FontWeight, HighlightStyle, IntoElement, ParentElement, Pixels,
+  Render, ScrollStrategy, SharedString, Styled, StyledText, Subscription, Task, UniformListScrollHandle, Window, div,
+  px, uniform_list,
 };
 use openit_core::pdf_text::Match;
 
@@ -22,6 +25,7 @@ use gpui_kit::component::{Icon, IconName};
 const MAX_RESULT_ROWS: usize = 8;
 /// Fixed height of one result row, so the list always ends on a whole row.
 const ROW_HEIGHT: f32 = 28.;
+const RESULT_FONT_SIZE: f32 = 13.;
 /// Fixed height of the query row.
 const HEADER_HEIGHT: f32 = 48.;
 /// Fixed height of the editor's replace row.
@@ -40,7 +44,7 @@ const CORNER_WIDTH: f32 = 440.;
 /// Room kept at the right of the corner card for the document's scrollbar.
 const SCROLLBAR_GUTTER: f32 = 12.;
 /// How long after the last keystroke the query is searched.
-const DEBOUNCE_MS: u64 = 100;
+pub(crate) const DEBOUNCE_MS: u64 = 100;
 
 /// What the find bar decided.
 pub enum FindBarEvent {
@@ -72,8 +76,10 @@ pub struct FindBar {
   input: Entity<InputState>,
   /// Rows of the results list. Only the PDF reader fills it.
   matches: Arc<[Match]>,
+  results_scroll: UniformListScrollHandle,
   total: usize,
   current: Option<usize>,
+  notice: Option<SharedString>,
   query_task: Option<Task<()>>,
   /// Present only in the editor, which can replace and match case.
   editing: Option<Editing>,
@@ -91,7 +97,14 @@ impl FindBar {
     input.update(cx, |state, cx| state.focus(window, cx));
     let subscription = cx.subscribe(&input, |this, input, event: &InputEvent, cx| match event {
       InputEvent::Change => {
+        this.set_notice(None, cx);
         let query = input.read(cx).value().to_string();
+        // The PDF reader debounces the search itself, so it can invalidate
+        // stale results and report indexing or searching immediately.
+        if !this.corner && this.editing.is_none() {
+          cx.emit(FindBarEvent::QueryChanged(query));
+          return;
+        }
         this.query_task = Some(cx.spawn(async move |this, cx| {
           cx.background_executor().timer(Duration::from_millis(DEBOUNCE_MS)).await;
           let _ = this.update(cx, |_, cx| cx.emit(FindBarEvent::QueryChanged(query)));
@@ -103,8 +116,10 @@ impl FindBar {
     Self {
       input,
       matches: Arc::from([]),
+      results_scroll: UniformListScrollHandle::new(),
       total: 0,
       current: None,
+      notice: None,
       query_task: None,
       editing: None,
       corner: false,
@@ -121,15 +136,23 @@ impl FindBar {
     self
   }
 
+  /// Focus the preview search and select the query for immediate replacement.
+  pub(crate) fn for_preview(query: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    let bar = Self::new(window, cx).in_corner();
+    if !query.is_empty() {
+      bar.input.update(cx, |state, cx| {
+        state.set_value(query.to_owned(), window, cx);
+        state.select_all(window, cx);
+      });
+    }
+    bar
+  }
+
   /// Open the bar for the editor: `query` prefilled and selected, the case
   /// toggle off, and the replace row open when `replace` is set. The caller
   /// searches for `query` itself; prefilling emits no [`FindBarEvent::QueryChanged`].
   pub fn for_editor(query: &str, replace: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-    let mut bar = Self::new(window, cx).in_corner();
-    bar.input.update(cx, |state, cx| {
-      state.set_value(query.to_owned(), window, cx);
-      state.select_all(window, cx);
-    });
+    let mut bar = Self::for_preview(query, window, cx);
     let replacement = cx.new(|cx| InputState::new(window, cx).placeholder("Replace"));
     bar.editing = Some(Editing {
       replacement,
@@ -203,11 +226,23 @@ impl FindBar {
     panel_height(self.matches.len()) + if replace { REPLACE_ROW_HEIGHT + 1. } else { 0. }
   }
 
+  /// Show a message in place of the count until the query or results change.
+  pub fn set_notice(&mut self, notice: Option<SharedString>, cx: &mut Context<Self>) {
+    if self.notice != notice {
+      self.notice = notice;
+      cx.notify();
+    }
+  }
+
   /// Replace the results list and the current match.
   pub fn set_results(&mut self, matches: Arc<[Match]>, current: Option<usize>, cx: &mut Context<Self>) {
+    self.notice = None;
     self.total = matches.len();
     self.matches = matches;
     self.current = current;
+    if let Some(index) = current {
+      self.results_scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+    }
     cx.notify();
   }
 
@@ -216,6 +251,7 @@ impl FindBar {
     if self.total == total && self.current == current {
       return;
     }
+    self.notice = None;
     self.total = total;
     self.current = current;
     cx.notify();
@@ -235,22 +271,76 @@ pub fn count_label(total: usize, current: Option<usize>, query_empty: bool) -> S
   format!("{position} of {total}")
 }
 
+/// Fit the highlighted passage to the remaining space after the page number.
+fn result_text(hit: &Match, label: &str, width: Pixels, window: &Window) -> SharedString {
+  let style = window.text_style();
+  let size = px(RESULT_FONT_SIZE);
+  let measure = |text: &str| {
+    window
+      .text_system()
+      .layout_line(text, size, &[style.to_run(text.len())], None)
+      .width
+  };
+  // Two px_3 insets plus gap_2.
+  let available = width - measure(label).max(px(52.)) - window.rem_size() * 2.;
+  let mut bold = style.to_run(hit.highlight.len());
+  bold.font.weight = FontWeight::BOLD;
+  let runs = [
+    style.to_run(hit.highlight.start),
+    bold,
+    style.to_run(hit.context.len().saturating_sub(hit.highlight.end)),
+  ];
+  let layout = window.text_system().layout_line(hit.context.as_str(), size, &runs, None);
+  if layout.width <= available {
+    return SharedString::from(hit.context.as_str());
+  }
+  let end = layout.index_for_x(available - measure("...")).unwrap_or(hit.context.len());
+  cut_result(&hit.context, hit.highlight.end, end).into()
+}
+
+fn cut_result(text: &str, match_end: usize, limit: usize) -> String {
+  let end = text
+    .char_indices()
+    .rfind(|(index, ch)| *index <= limit && ch.is_whitespace())
+    .map_or(match_end, |(index, _)| index);
+  let words = text.get(..end.max(match_end)).unwrap_or(text);
+  format!("{}...", words.trim_end())
+}
+
 impl FindBar {
   /// One fixed-height row per visible match.
   fn result_rows(
     &self,
+    range: Range<usize>,
     palette: &openit_core::theme::UiPalette,
+    window: &Window,
     cx: &Context<Self>,
   ) -> Vec<gpui_kit::Stateful<gpui_kit::Div>> {
     let muted = hsla(palette.muted_foreground);
     let current = self.current;
-    visible_row_range(self.matches.len(), current)
+    let width = self
+      .results_scroll
+      .0
+      .borrow()
+      .last_item_size
+      .map_or(px(CARD_MAX_WIDTH), |size| size.item.width);
+    range
       .filter_map(|index| self.matches.get(index).map(|hit| (index, hit)))
       .map(|(index, hit)| {
         let selected = current == Some(index);
+        let label = format!("p. {} · {}", hit.start.page.saturating_add(1), index.saturating_add(1));
+        let text = result_text(hit, &label, width, window);
         div()
           .id(("find-row", index))
+          .role(gpui_kit::Role::ListBoxOption)
+          .aria_label(format!(
+            "Match {}, page {}: {}",
+            index.saturating_add(1),
+            hit.start.page.saturating_add(1),
+            hit.context
+          ))
           .flex()
+          .w_full()
           .items_center()
           .gap_2()
           .px_3()
@@ -259,13 +349,7 @@ impl FindBar {
           .cursor_pointer()
           .when(selected, |row| row.bg(hsla(palette.list_active)))
           .hover(|row| row.bg(hsla(palette.list_hover)))
-          .child(
-            div()
-              .flex_shrink_0()
-              .w(px(52.))
-              .text_color(muted)
-              .child(format!("p. {}", hit.start.page.saturating_add(1))),
-          )
+          .child(div().flex_shrink_0().min_w(px(52.)).text_color(muted).child(label))
           .child(
             div()
               .flex_1()
@@ -273,7 +357,13 @@ impl FindBar {
               .overflow_hidden()
               .text_ellipsis()
               .whitespace_nowrap()
-              .child(SharedString::from(hit.context.as_str())),
+              .child(StyledText::new(text).with_highlights([(
+                hit.highlight.clone(),
+                HighlightStyle {
+                  font_weight: Some(FontWeight::BOLD),
+                  ..Default::default()
+                },
+              )])),
           )
           .on_click(cx.listener(move |_, _, _, cx| cx.emit(FindBarEvent::Pick(index))))
       })
@@ -282,11 +372,18 @@ impl FindBar {
 }
 
 impl FindBar {
+  /// The active operation or its result, displayed next to the query.
+  pub(crate) fn summary(&self, cx: &gpui_kit::App) -> SharedString {
+    self.notice.clone().unwrap_or_else(|| {
+      let query = self.input.read(cx).value();
+      count_label(self.total, self.current, query.trim().is_empty()).into()
+    })
+  }
+
   /// The query row: the editor's replace toggle, the field, the editor's case
   /// toggle, previous/next, the count, and Done.
   fn header(&self, palette: &openit_core::theme::UiPalette, cx: &Context<Self>) -> gpui_kit::Div {
-    let query = self.input.read(cx).value().to_string();
-    let label: SharedString = count_label(self.total, self.current, query.trim().is_empty()).into();
+    let label = self.summary(cx);
     let toggled = hsla(palette.list_active);
     let editing = self
       .editing
@@ -395,11 +492,13 @@ impl FindBar {
 }
 
 impl Render for FindBar {
-  fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+  fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
     let palette = cx.global::<ActivePalette>().0;
     let border = overlay_border(&palette);
-    let rows = self.result_rows(&palette, cx);
-    let rows_len = rows.len();
+    let rows_len = self.matches.len();
+    let max_height = f32::from(window.viewport_size().height)
+      .mul_add(0.5, -panel_height(0))
+      .max(ROW_HEIGHT);
     let corner = self.corner;
     // A transparent frame that only positions the card: it handles no mouse
     // input, so the margins around the card stay part of the document.
@@ -415,55 +514,56 @@ impl Render for FindBar {
       })
       .child(
         div()
-        .key_context("FindBar")
-        .occlude()
-        .flex()
-        .flex_col()
-        .w_full()
-        .max_w(px(if corner { CORNER_WIDTH } else { CARD_MAX_WIDTH }))
-        .overflow_hidden()
-        .rounded_lg()
-        .bg(hsla(palette.sidebar))
-        .border_1()
-        .border_color(border)
-        .shadow_lg()
-        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        // Up and Down in the field walk the matches, like the results list beneath it.
-        .capture_action(cx.listener(|_, _: &MoveUp, window, cx| {
-          cx.stop_propagation();
-          window.dispatch_action(Box::new(PreviousMatch), cx);
-        }))
-        .capture_action(cx.listener(|_, _: &MoveDown, window, cx| {
-          cx.stop_propagation();
-          window.dispatch_action(Box::new(NextMatch), cx);
-        }))
-        .on_action(cx.listener(|this, _: &ReplaceMatch, _, cx| {
-          if let Some(replacement) = this.replacement(cx) {
-            cx.emit(FindBarEvent::Replace(replacement));
-          }
-        }))
-        .on_action(cx.listener(|this, _: &ReplaceAllMatches, _, cx| {
-          if let Some(replacement) = this.replacement(cx) {
-            cx.emit(FindBarEvent::ReplaceAll(replacement));
-          }
-        }))
-        .child(self.header(&palette, cx))
-        .children(self.replace_row(&palette))
-        .when(rows_len > 0, |bar| {
-          bar.child(
-            div()
-              .id("find-results")
-              .flex()
-              .flex_col()
-              .max_h(px(list_height(rows_len)))
-              .overflow_y_scroll()
+          .key_context("FindBar")
+          .occlude()
+          .flex()
+          .flex_col()
+          .w_full()
+          .max_w(px(if corner { CORNER_WIDTH } else { CARD_MAX_WIDTH }))
+          .overflow_hidden()
+          .rounded_lg()
+          .bg(hsla(palette.sidebar))
+          .border_1()
+          .border_color(border)
+          .shadow_lg()
+          .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+          // Up and Down in the field walk the matches, like the results list beneath it.
+          .capture_action(cx.listener(|_, _: &MoveUp, window, cx| {
+            cx.stop_propagation();
+            window.dispatch_action(Box::new(PreviousMatch), cx);
+          }))
+          .capture_action(cx.listener(|_, _: &MoveDown, window, cx| {
+            cx.stop_propagation();
+            window.dispatch_action(Box::new(NextMatch), cx);
+          }))
+          .on_action(cx.listener(|this, _: &ReplaceMatch, _, cx| {
+            if let Some(replacement) = this.replacement(cx) {
+              cx.emit(FindBarEvent::Replace(replacement));
+            }
+          }))
+          .on_action(cx.listener(|this, _: &ReplaceAllMatches, _, cx| {
+            if let Some(replacement) = this.replacement(cx) {
+              cx.emit(FindBarEvent::ReplaceAll(replacement));
+            }
+          }))
+          .child(self.header(&palette, cx))
+          .children(self.replace_row(&palette))
+          .when(rows_len > 0, |bar| {
+            bar.child(
+              uniform_list(
+                "find-results",
+                rows_len,
+                cx.processor(move |this, range, window, cx| this.result_rows(range, &palette, window, cx)),
+              )
+              .track_scroll(&self.results_scroll)
+              .h(px(list_height(rows_len).min(max_height)))
+              .w_full()
               .border_t_1()
               .border_color(border)
-              .text_size(px(13.))
-              .children(rows),
-          )
-        })
-        .capture_action(cx.listener(|_, _: &gpui_kit::component::input::Escape, _, cx| cx.emit(FindBarEvent::Close))),
+              .text_size(px(RESULT_FONT_SIZE)),
+            )
+          })
+          .capture_action(cx.listener(|_, _: &gpui_kit::component::input::Escape, _, cx| cx.emit(FindBarEvent::Close))),
       )
   }
 }
@@ -480,22 +580,17 @@ fn text_button(
   palette: &openit_core::theme::UiPalette,
   on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> impl IntoElement {
-  div()
-    .id(id)
-    .flex_shrink_0()
-    .px_2()
-    .rounded_sm()
-    .cursor_pointer()
-    .text_size(px(13.))
+  Button::new(id)
+    .ghost()
+    .small()
+    .tab_stop(true)
     .text_color(hsla(palette.muted_foreground))
-    .hover(|button| button.bg(hsla(palette.list_hover)))
-    .child(label)
+    .label(label)
     .on_click(on_click)
 }
 
-/// The space the bar takes for `matches` results: the card's margins and
-/// border, its header, and the list when there are rows. Rows and header are
-/// fixed-height, so this is exact.
+/// The maximum space the bar takes for `matches` results, including margins
+/// and border. Short windows show fewer rows.
 #[must_use]
 pub fn panel_height(matches: usize) -> f32 {
   let list = if matches == 0 {
@@ -512,20 +607,55 @@ fn list_height(matches: usize) -> f32 {
   f32::from(u16::try_from(rows).unwrap_or(u16::MAX)) * ROW_HEIGHT
 }
 
-/// The slice of matches drawn in the results list, clustered on the current hit.
-fn visible_row_range(total: usize, current: Option<usize>) -> Range<usize> {
-  if total <= MAX_RESULT_ROWS {
-    return 0..total;
-  }
-  let current = current.unwrap_or(0).min(total.saturating_sub(1));
-  let before = MAX_RESULT_ROWS.saturating_sub(1) / 2;
-  let start = current.saturating_sub(before).min(total.saturating_sub(MAX_RESULT_ROWS));
-  start..start.saturating_add(MAX_RESULT_ROWS).min(total)
-}
-
 #[cfg(test)]
 mod tests {
   use super::count_label;
+
+  #[test]
+  fn a_cut_result_keeps_the_match_and_only_complete_context_words() {
+    let text = "Café answers the page question";
+    for prefix in ["Café answers the", "Café answers the pa"] {
+      assert_eq!(super::cut_result(text, "Café".len(), prefix.len()), "Café answers the...");
+    }
+    assert_eq!(super::cut_result(text, "Café".len(), 2), "Café...");
+  }
+
+  #[gpui_kit::test]
+  fn results_scroll_beyond_the_visible_rows_and_follow_the_current_hit(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::{ScrollDelta, ScrollEvent, point, px};
+    use openit_core::pdf_text::{Match, TextPos};
+
+    cx.update(gpui_kit::init);
+    let (_dir, _store) = crate::document_view::tests::install_globals(cx);
+    let hits: std::sync::Arc<[_]> = (0..40)
+      .map(|page| {
+        let start = TextPos { page, line: 0, run: 0, ch: 0 };
+        Match {
+          start,
+          end: TextPos { ch: 5, ..start },
+          context: "Alpha".to_owned(),
+          highlight: 0..5,
+        }
+      })
+      .collect();
+    let (bar, cx) = cx.add_window_view(super::FindBar::new);
+    bar.update(cx, |bar, cx| bar.set_results(hits.clone(), Some(0), cx));
+    cx.run_until_parked();
+    let scroll = bar.read_with(cx, |bar, _| bar.results_scroll.0.borrow().base_handle.clone());
+    cx.simulate_event(ScrollEvent {
+      position: scroll.bounds().center(),
+      delta: ScrollDelta::Pixels(point(px(0.), px(-300.))),
+      ..Default::default()
+    });
+    cx.run_until_parked();
+    assert!(scroll.offset().y < -px(super::list_height(40)));
+    bar.update(cx, |bar, cx| bar.set_results(hits.clone(), Some(39), cx));
+    cx.run_until_parked();
+    assert!(-scroll.offset().y + scroll.bounds().size.height >= px(super::ROW_HEIGHT.mul_add(40., -1.)));
+    bar.update(cx, |bar, cx| bar.set_results(hits, Some(0), cx));
+    cx.run_until_parked();
+    assert_eq!(scroll.offset().y, px(0.));
+  }
 
   #[core::prelude::v1::test]
   fn count_label_reads_like_a_finder() {

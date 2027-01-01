@@ -1,6 +1,7 @@
 //! OpenIt desktop application binary.
 
 mod actions;
+mod app_state;
 mod assets;
 mod cache;
 mod cli;
@@ -13,6 +14,7 @@ mod fetch;
 mod find_bar;
 mod font_picker;
 mod handoff;
+mod heading_picker;
 mod image_cache;
 mod image_decode;
 mod image_view;
@@ -33,6 +35,7 @@ mod theme_picker;
 mod title_bar;
 mod updater;
 mod window;
+mod zoom;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -82,8 +85,7 @@ struct LastWindowQuitSubscription {
 
 impl Global for LastWindowQuitSubscription {}
 
-/// App-level last-window observer. Captures no entities: gpui-pre keeps a closed
-/// window's platform state, and a strong view here would leak the document with it.
+/// The observer must not retain documents after their windows close.
 pub(crate) fn install_last_window_quit(cx: &mut App) {
   cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
   cx.default_global::<QuitInProgress>();
@@ -96,8 +98,9 @@ pub(crate) fn install_last_window_quit(cx: &mut App) {
   cx.set_global(LastWindowQuitSubscription { _subscription: subscription });
 }
 
-fn on_last_window_closed(cx: &mut App, _: gpui_kit::WindowId) {
-  if cx.try_global::<QuitInProgress>().is_some_and(|quit| quit.0) {
+fn on_last_window_closed(cx: &mut App, id: gpui_kit::WindowId) {
+  window::closed(id, cx);
+  if cx.try_global::<QuitInProgress>().is_some_and(|quit| quit.0) || updater::downloading(cx) {
     return;
   }
   if !crate::handoff::should_quit_after_last_window(cx) {
@@ -151,7 +154,8 @@ impl QuitParticipant for ImageView {
     Self::close_decided(self)
   }
   fn close_after_save(&self) -> bool {
-    Self::close_after_save()
+    // The decision task awaits the save before it allows the close.
+    false
   }
   fn flush_checkpoint(&mut self, cx: &mut Context<Self>) -> Task<Result<(), String>> {
     Self::flush_checkpoint(self, cx)
@@ -207,6 +211,15 @@ impl UnsavedParticipant for DocumentView {
 }
 
 impl UnsavedParticipant for ImageView {
+  fn needs_close_decision(&self) -> bool {
+    Self::needs_close_decision(self)
+  }
+  fn close_decision(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
+    Self::request_close_decision(self, window, cx)
+  }
+}
+
+impl UnsavedParticipant for PdfView {
   fn needs_close_decision(&self) -> bool {
     Self::needs_close_decision(self)
   }
@@ -309,31 +322,32 @@ impl QuitWork {
   }
 }
 
-/// Write every image edit still waiting on its debounce.
-pub(crate) fn flush_pending_image_writes(cx: &mut App) -> Vec<Task<Result<(), String>>> {
-  let handles: Vec<WindowHandle<ImageView>> = cx
-    .windows()
-    .into_iter()
-    .filter_map(|window| window.downcast::<ImageView>())
-    .collect();
-  let mut writes = Vec::new();
-  for handle in handles {
-    if let Ok(Some(write)) = handle.update(cx, |view, _, cx| view.flush_pending_write(cx)) {
-      writes.push(write);
-    }
-  }
-  writes
-}
-
 /// Ask each window with unsaved work what to do, then quit. Cancelling any prompt keeps
 /// the application open, and Discard drops that window's recovery draft.
 pub fn request_quit(cx: &mut App) -> Task<bool> {
+  if updater::downloading(cx) {
+    return Task::ready(false);
+  }
+  finish_quit(None, cx)
+}
+
+/// The updater installs only after save prompts, draft writes and all other
+/// cleanups have completed. A failed installation reopens the quit gate.
+type QuitOperation = Box<dyn FnOnce(&mut App) -> Task<bool>>;
+
+fn finish_quit(operation: Option<QuitOperation>, cx: &mut App) -> Task<bool> {
+  let confirmed = confirm_quit(cx);
+  cx.spawn(async move |cx| confirmed.await && cx.update(|cx| drain_and_quit(operation, cx)).await)
+}
+
+fn confirm_quit(cx: &mut App) -> Task<bool> {
   let quit = cx.default_global::<QuitInProgress>();
   if quit.0 {
     return Task::ready(false);
   }
   quit.0 = true;
   cx.default_global::<QuitCommitted>().0 = false;
+  cx.default_global::<PendingCleanups>();
   // Collected inside the task: a Cmd+Q dispatched by a window arrives with that
   // window on the stack, where it can be neither read nor updated.
   cx.spawn(async move |cx| {
@@ -341,6 +355,7 @@ pub fn request_quit(cx: &mut App) -> Task<bool> {
       let mut decisions = Vec::new();
       collect_decisions::<DocumentView>(&mut decisions, cx);
       collect_decisions::<ImageView>(&mut decisions, cx);
+      collect_decisions::<PdfView>(&mut decisions, cx);
       decisions
     });
     for decision in decisions {
@@ -349,23 +364,39 @@ pub fn request_quit(cx: &mut App) -> Task<bool> {
         return false;
       }
     }
-    cx.update(drain_and_quit).await
+    true
+  })
+}
+
+fn drain_cleanups(cx: &App) -> Task<()> {
+  if cx.global::<PendingCleanups>().0.is_empty() {
+    return Task::ready(());
+  }
+  cx.spawn(async |cx| {
+    loop {
+      let cleanups = cx.update_global::<PendingCleanups, _>(|pending, _| std::mem::take(&mut pending.0));
+      if cleanups.is_empty() {
+        break;
+      }
+      for cleanup in cleanups {
+        cleanup.await;
+      }
+    }
   })
 }
 
 /// Flush every open document, refusing to quit on a failed draft or save.
-fn drain_and_quit(cx: &mut App) -> Task<bool> {
+fn drain_and_quit(operation: Option<QuitOperation>, cx: &mut App) -> Task<bool> {
   let mut work = QuitWork::default();
   work.collect::<DocumentView>(cx);
   work.collect::<ImageView>(cx);
   work.collect::<PdfView>(cx);
   let QuitWork { flushes, drains, aborts } = work;
-  if cx.has_global::<SettingsStore>()
-    && let Some(settings_write) = cx.update_global::<SettingsStore, _>(|store, _| store.take_write())
-  {
-    cx.update_default_global::<PendingCleanups, _>(|pending, _| pending.0.push(settings_write));
-  }
+  let settings_write = cx.try_global::<SettingsStore>().and_then(SettingsStore::pending_write);
   cx.spawn(async move |cx| {
+    if let Some(write) = settings_write {
+      write.await;
+    }
     let mut failed = false;
     for (flush, durable_close) in flushes {
       if let Err(error) = flush.await
@@ -382,14 +413,10 @@ fn drain_and_quit(cx: &mut App) -> Task<bool> {
         Drain::Lost => failed = true,
       }
     }
-    loop {
-      let cleanups = cx.update_global::<PendingCleanups, _>(|pending, _| std::mem::take(&mut pending.0));
-      if cleanups.is_empty() {
-        break;
-      }
-      for cleanup in cleanups {
-        cleanup.await;
-      }
+    cx.update(|cx| drain_cleanups(cx)).await;
+    let restart = operation.is_some() && !cfg!(windows);
+    if !failed && let Some(operation) = operation {
+      failed = !cx.update(operation).await;
     }
     if failed {
       for abort in aborts {
@@ -398,8 +425,17 @@ fn drain_and_quit(cx: &mut App) -> Task<bool> {
       cx.update_global::<QuitInProgress, _>(|quit, _| quit.0 = false);
       cx.update_global::<QuitCommitted, _>(|quit, _| quit.0 = false);
     } else {
-      cx.update_global::<QuitCommitted, _>(|quit, _| quit.0 = true);
-      cx.update(|cx| cx.quit());
+      cx.update(|cx| {
+        cx.global_mut::<QuitCommitted>().0 = true;
+        if restart {
+          // GPUI's macOS and Linux launchers wait for this process (and
+          // therefore our IPC listener) to exit before opening the update.
+          cx.set_restart_arguments(Vec::new());
+          cx.restart();
+        } else {
+          cx.quit();
+        }
+      });
     }
     !failed
   })
@@ -441,6 +477,7 @@ fn handle_set_diff_layout(action: &actions::SetDiffLayout, cx: &mut App) {
   reason = "GPUI action handlers receive a mutable App"
 )]
 fn handle_open_file(cx: &mut App) {
+  let requester = cx.active_window();
   let receiver = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
     files: true,
     directories: false,
@@ -450,9 +487,13 @@ fn handle_open_file(cx: &mut App) {
   cx.spawn(async move |cx| {
     let paths = match receiver.await {
       Ok(Ok(Some(paths))) => paths,
-      Ok(Ok(None)) | Err(_) => return,
+      Ok(Ok(None)) => return,
+      Err(error) => {
+        cx.update(|cx| window::show_error_in(requester, "Cannot open the file picker".into(), error.to_string(), cx));
+        return;
+      },
       Ok(Err(error)) => {
-        tracing::error!(%error, "file picker failed");
+        cx.update(|cx| window::show_error_in(requester, "Cannot open the file picker".into(), error.to_string(), cx));
         return;
       },
     };
@@ -465,20 +506,21 @@ fn handle_open_file(cx: &mut App) {
 
 /// Open what the clipboard holds: copied files open their originals, an image
 /// becomes an untitled PNG document, and text becomes an untitled text
-/// document. Nothing happens for an empty clipboard.
+/// document. If there's nothing to open, show a brief hint without taking focus.
 pub(crate) fn handle_new_from_clipboard(cx: &mut App) {
   let Some(item) = cx.read_from_clipboard() else {
-    tracing::info!("clipboard is empty; nothing to open");
+    title_bar::empty_clipboard(cx);
     return;
   };
   let paths: Vec<PathBuf> = item
     .entries
     .iter()
     .filter_map(|entry| match entry {
-      gpui_kit::ClipboardEntry::ExternalPaths(paths) => Some(paths.paths().to_vec()),
+      gpui_kit::ClipboardEntry::ExternalPaths(paths) => Some(paths.paths()),
       _ => None,
     })
     .flatten()
+    .cloned()
     .collect();
   if !paths.is_empty() {
     apply_open_request(paths, cx);
@@ -492,8 +534,8 @@ pub(crate) fn handle_new_from_clipboard(cx: &mut App) {
     window::open_clipboard_image_window(image, cx);
     return;
   }
-  let Some(text) = item.text() else {
-    tracing::info!("clipboard holds nothing OpenIt can open");
+  let Some(text) = item.text().filter(|text| !text.is_empty()) else {
+    title_bar::empty_clipboard(cx);
     return;
   };
   open_untitled_text(text, cx);
@@ -545,128 +587,170 @@ fn open_recovery_store() -> Option<Arc<RecoveryStore>> {
     },
   }
 }
-/// Key context of a focused Markdown preview, minus any text field, find bar or dialog inside it.
-const PREVIEW_KEYS: &str = "MarkdownPreview && !Input && !FindBar && !Dialog";
+/// Bind unmodified reading keys to the surfaces, not their surrounding
+/// windows. On a focused control Space and Enter belong to the control.
+const PREVIEW_KEYS: &str = "MarkdownPreview && !Input";
+const PDF_KEYS: &str = "PdfPages && !Input && !FindBar";
+const IMAGE_KEYS: &str = "ImageSurface";
+/// Every window that shows a document.
+const ANY_DOCUMENT: &str = "DocumentView || ImageView || PdfView";
+/// Windows with text to search.
+const SEARCHABLE: &str = "DocumentView || PdfView";
+/// The text editor itself.
+const EDITOR: &str = "Input && mode == editor";
+
+/// A key with the platform's command modifier: Cmd on macOS, Ctrl elsewhere.
+/// Only one of the two is ever bound, because macOS text fields use Ctrl for
+/// their own movement keys.
+#[cfg(target_os = "macos")]
+macro_rules! primary {
+  ($key:literal) => {
+    concat!("cmd-", $key)
+  };
+}
+#[cfg(not(target_os = "macos"))]
+macro_rules! primary {
+  ($key:literal) => {
+    concat!("ctrl-", $key)
+  };
+}
+
+/// A two-step shortcut that starts with Cmd/Ctrl+K.
+macro_rules! chord {
+  ($key:literal) => {
+    concat!(primary!("k"), " ", primary!($key))
+  };
+}
 
 /// Install every key binding. Image and PDF shortcuts are scoped to their own
 /// window, where `cmd-r`, `cmd-l`, and `cmd-f` cannot collide with a text action.
 fn bind_keys(cx: &mut App) {
+  use gpui_kit::component::input;
+
   cx.bind_keys([
-    KeyBinding::new("escape", gpui_kit::component::input::Escape, Some("Updates")),
-    KeyBinding::new("cmd-s", actions::Save, None),
-    KeyBinding::new("ctrl-s", actions::Save, None),
-    KeyBinding::new("cmd-o", actions::OpenFile, None),
-    KeyBinding::new("ctrl-o", actions::OpenFile, None),
-    KeyBinding::new("cmd-p", actions::GoToFile, None),
-    KeyBinding::new("ctrl-p", actions::GoToFile, None),
-    KeyBinding::new("cmd-n", actions::NewFromClipboard, None),
-    KeyBinding::new("ctrl-n", actions::NewFromClipboard, None),
-    KeyBinding::new("cmd-v", gpui_kit::component::input::Paste, Some("EmptyView")),
-    KeyBinding::new("ctrl-v", gpui_kit::component::input::Paste, Some("EmptyView")),
-    KeyBinding::new("cmd-shift-e", actions::ToggleMode, None),
-    KeyBinding::new("ctrl-shift-e", actions::ToggleMode, None),
-    KeyBinding::new("cmd-shift-d", actions::ShowChanges, None),
-    KeyBinding::new("ctrl-shift-d", actions::ShowChanges, None),
-    KeyBinding::new("cmd-k cmd-t", actions::ColorTheme, None),
-    KeyBinding::new("ctrl-k ctrl-t", actions::ColorTheme, None),
-    KeyBinding::new("cmd-k cmd-u", actions::UiFont, None),
-    KeyBinding::new("ctrl-k ctrl-u", actions::UiFont, None),
-    KeyBinding::new("cmd-k cmd-c", actions::CodeFont, None),
-    KeyBinding::new("ctrl-k ctrl-c", actions::CodeFont, None),
-    KeyBinding::new("cmd-w", actions::CloseWindow, None),
-    KeyBinding::new("ctrl-w", actions::CloseWindow, None),
-    KeyBinding::new("cmd-q", actions::Quit, None),
-    KeyBinding::new("ctrl-q", actions::Quit, None),
-    KeyBinding::new("cmd-=", actions::ZoomIn, Some("ImageView")),
-    KeyBinding::new("ctrl-=", actions::ZoomIn, Some("ImageView")),
-    KeyBinding::new("cmd--", actions::ZoomOut, Some("ImageView")),
-    KeyBinding::new("ctrl--", actions::ZoomOut, Some("ImageView")),
-    KeyBinding::new("cmd-0", actions::ZoomToFit, Some("ImageView")),
-    KeyBinding::new("ctrl-0", actions::ZoomToFit, Some("ImageView")),
-    KeyBinding::new("cmd-1", actions::ActualSize, Some("ImageView")),
-    KeyBinding::new("ctrl-1", actions::ActualSize, Some("ImageView")),
-    KeyBinding::new("cmd-z", gpui_kit::component::input::Undo, Some("ImageView")),
-    KeyBinding::new("ctrl-z", gpui_kit::component::input::Undo, Some("ImageView")),
-    KeyBinding::new("cmd-shift-z", gpui_kit::component::input::Redo, Some("ImageView")),
-    KeyBinding::new("ctrl-shift-z", gpui_kit::component::input::Redo, Some("ImageView")),
-    KeyBinding::new("cmd-shift-s", actions::Export, Some("ImageView")),
-    KeyBinding::new("ctrl-shift-s", actions::Export, Some("ImageView")),
-    KeyBinding::new("cmd-l", actions::RotateLeft, Some("ImageView")),
-    KeyBinding::new("ctrl-l", actions::RotateLeft, Some("ImageView")),
-    KeyBinding::new("cmd-r", actions::RotateRight, Some("ImageView")),
-    KeyBinding::new("ctrl-r", actions::RotateRight, Some("ImageView")),
-    KeyBinding::new("cmd-=", actions::ZoomIn, Some("PdfView")),
-    KeyBinding::new("ctrl-=", actions::ZoomIn, Some("PdfView")),
-    KeyBinding::new("cmd--", actions::ZoomOut, Some("PdfView")),
-    KeyBinding::new("ctrl--", actions::ZoomOut, Some("PdfView")),
-    KeyBinding::new("cmd-0", actions::ZoomToFit, Some("PdfView")),
-    KeyBinding::new("ctrl-0", actions::ZoomToFit, Some("PdfView")),
-    KeyBinding::new("cmd-1", actions::ActualSize, Some("PdfView")),
-    KeyBinding::new("ctrl-1", actions::ActualSize, Some("PdfView")),
-    KeyBinding::new("cmd-f", actions::Find, Some("PdfView")),
-    KeyBinding::new("ctrl-f", actions::Find, Some("PdfView")),
-    KeyBinding::new("cmd-g", actions::NextMatch, Some("PdfView")),
-    KeyBinding::new("ctrl-g", actions::NextMatch, Some("PdfView")),
-    KeyBinding::new("cmd-shift-g", actions::PreviousMatch, Some("PdfView")),
-    KeyBinding::new("ctrl-shift-g", actions::PreviousMatch, Some("PdfView")),
-    KeyBinding::new("cmd-f", actions::Find, Some("DocumentView")),
-    KeyBinding::new("ctrl-f", actions::Find, Some("DocumentView")),
-    KeyBinding::new("cmd-g", actions::NextMatch, Some("DocumentView")),
-    KeyBinding::new("ctrl-g", actions::NextMatch, Some("DocumentView")),
-    KeyBinding::new("cmd-shift-g", actions::PreviousMatch, Some("DocumentView")),
-    KeyBinding::new("ctrl-shift-g", actions::PreviousMatch, Some("DocumentView")),
-    KeyBinding::new("cmd-d", actions::SelectNextOccurrence, Some("Input && mode == editor")),
-    KeyBinding::new("ctrl-d", actions::SelectNextOccurrence, Some("Input && mode == editor")),
-    // From the editor's find bar: select the current match and go back to the text.
-    KeyBinding::new("cmd-d", actions::SelectNextOccurrence, Some("FindBar")),
-    KeyBinding::new("ctrl-d", actions::SelectNextOccurrence, Some("FindBar")),
-    KeyBinding::new(
-      "ctrl-space",
-      gpui_kit::component::input::ShowCompletions,
-      Some("Input && mode == editor"),
-    ),
-    KeyBinding::new("alt-cmd-g", actions::GoToPage, Some("PdfView")),
-    KeyBinding::new("alt-ctrl-g", actions::GoToPage, Some("PdfView")),
-    KeyBinding::new("cmd-g", actions::NextMatch, Some("FindBar")),
-    KeyBinding::new("ctrl-g", actions::NextMatch, Some("FindBar")),
-    KeyBinding::new("cmd-shift-g", actions::PreviousMatch, Some("FindBar")),
-    KeyBinding::new("ctrl-shift-g", actions::PreviousMatch, Some("FindBar")),
-    KeyBinding::new("cmd-a", actions::SelectAll, Some("PdfView")),
-    KeyBinding::new("ctrl-a", actions::SelectAll, Some("PdfView")),
-    KeyBinding::new("cmd-c", actions::Copy, Some("PdfView")),
-    KeyBinding::new("ctrl-c", actions::Copy, Some("PdfView")),
-    KeyBinding::new("cmd-shift-m", actions::ConvertToMarkdown, Some("PdfView")),
-    KeyBinding::new("ctrl-shift-m", actions::ConvertToMarkdown, Some("PdfView")),
-    KeyBinding::new("cmd-shift-p", actions::PdfPages, Some("PdfView")),
-    KeyBinding::new("ctrl-shift-p", actions::PdfPages, Some("PdfView")),
-    KeyBinding::new("pageup", actions::PageUp, Some("PdfView")),
-    KeyBinding::new("pagedown", actions::PageDown, Some("PdfView")),
-    KeyBinding::new("home", actions::FirstPage, Some("PdfView")),
-    KeyBinding::new("end", actions::LastPage, Some("PdfView")),
+    KeyBinding::new("escape", input::Escape, Some("Updates")),
+    // Global bindings would shadow the editor's indent actions. Single-line
+    // fields use the same Input context, without the editor mode.
+    KeyBinding::new("tab", actions::FocusNext, Some("!(Input && mode == editor)")),
+    KeyBinding::new("shift-tab", actions::FocusPrevious, Some("!(Input && mode == editor)")),
+    KeyBinding::new(primary!("s"), actions::Save, None),
+    KeyBinding::new(primary!("o"), actions::OpenFile, None),
+    KeyBinding::new(primary!("p"), actions::GoToFile, None),
+    KeyBinding::new(primary!("n"), actions::NewFromClipboard, None),
+    KeyBinding::new(primary!(","), actions::OpenSettings, None),
+    KeyBinding::new(primary!("v"), input::Paste, Some("EmptyView")),
+    KeyBinding::new(primary!("shift-e"), actions::ToggleMode, None),
+    KeyBinding::new(primary!("shift-d"), actions::ShowChanges, None),
+    KeyBinding::new(chord!("t"), actions::ColorTheme, None),
+    KeyBinding::new(chord!("u"), actions::UiFont, None),
+    KeyBinding::new(chord!("c"), actions::CodeFont, None),
+    KeyBinding::new(primary!("w"), actions::CloseWindow, None),
+    KeyBinding::new(primary!("q"), actions::Quit, None),
+    KeyBinding::new(primary!("="), actions::ZoomIn, Some(ANY_DOCUMENT)),
+    KeyBinding::new(primary!("+"), actions::ZoomIn, Some(ANY_DOCUMENT)),
+    KeyBinding::new(primary!("-"), actions::ZoomOut, Some(ANY_DOCUMENT)),
+    KeyBinding::new(primary!("0"), actions::ZoomToFit, Some(ANY_DOCUMENT)),
+    KeyBinding::new(primary!("1"), actions::ActualSize, Some(ANY_DOCUMENT)),
+    KeyBinding::new(primary!("f"), actions::Find, Some(SEARCHABLE)),
+    KeyBinding::new(primary!("g"), actions::NextMatch, Some(SEARCHABLE)),
+    KeyBinding::new(primary!("shift-g"), actions::PreviousMatch, Some(SEARCHABLE)),
+    KeyBinding::new(primary!("shift-o"), actions::GoToHeading, Some(SEARCHABLE)),
     KeyBinding::new("enter", actions::NextMatch, Some("FindBar")),
     KeyBinding::new("shift-enter", actions::PreviousMatch, Some("FindBar")),
     KeyBinding::new("enter", actions::ReplaceMatch, Some("FindReplace")),
-    KeyBinding::new("cmd-enter", actions::ReplaceAllMatches, Some("FindReplace")),
-    KeyBinding::new("ctrl-enter", actions::ReplaceAllMatches, Some("FindReplace")),
+    KeyBinding::new(primary!("enter"), actions::ReplaceAllMatches, Some("FindReplace")),
   ]);
-  bind_preview_keys(cx);
+  #[cfg(target_os = "macos")]
+  cx.bind_keys([
+    KeyBinding::new("cmd-h", actions::HideApp, None),
+    KeyBinding::new("alt-cmd-h", actions::HideOthers, None),
+    KeyBinding::new("cmd-m", actions::MinimizeWindow, None),
+  ]);
+  #[cfg(not(target_os = "macos"))]
+  cx.bind_keys([
+    KeyBinding::new("f10", actions::OpenMenu, None),
+    KeyBinding::new("f11", actions::ToggleFullScreen, None),
+  ]);
+  bind_text_keys(cx);
+  bind_image_keys(cx);
+  bind_pdf_keys(cx);
 }
 
-/// The Markdown preview scrolls from the keyboard unless a text field or a dialog holds the keys.
-fn bind_preview_keys(cx: &mut App) {
+/// Text and Markdown windows. The preview scrolls from the keyboard unless a
+/// text field or a dialog holds the keys.
+fn bind_text_keys(cx: &mut App) {
+  use gpui_kit::component::input;
+
   cx.bind_keys([
-    KeyBinding::new("up", actions::PreviewLineUp, Some(PREVIEW_KEYS)),
-    KeyBinding::new("down", actions::PreviewLineDown, Some(PREVIEW_KEYS)),
-    KeyBinding::new("pageup", actions::PreviewPageUp, Some(PREVIEW_KEYS)),
-    KeyBinding::new("pagedown", actions::PreviewPageDown, Some(PREVIEW_KEYS)),
-    KeyBinding::new("shift-space", actions::PreviewPageUp, Some(PREVIEW_KEYS)),
-    KeyBinding::new("space", actions::PreviewPageDown, Some(PREVIEW_KEYS)),
-    KeyBinding::new("home", actions::PreviewTop, Some(PREVIEW_KEYS)),
-    KeyBinding::new("end", actions::PreviewBottom, Some(PREVIEW_KEYS)),
-    KeyBinding::new("cmd-up", actions::PreviewTop, Some(PREVIEW_KEYS)),
-    KeyBinding::new("cmd-down", actions::PreviewBottom, Some(PREVIEW_KEYS)),
-    KeyBinding::new("ctrl-home", actions::PreviewTop, Some(PREVIEW_KEYS)),
-    KeyBinding::new("ctrl-end", actions::PreviewBottom, Some(PREVIEW_KEYS)),
+    KeyBinding::new(primary!("shift-s"), actions::SaveAs, Some("DocumentView")),
+    KeyBinding::new(primary!("alt-g"), actions::GoToLine, Some("DocumentView")),
+    KeyBinding::new("f8", actions::NextProblem, Some("DocumentView")),
+    KeyBinding::new("shift-f8", actions::PreviousProblem, Some("DocumentView")),
+    KeyBinding::new(
+      primary!("d"),
+      input::SelectNextOccurrence,
+      Some("Input && mode == editor || EditorFind"),
+    ),
+    KeyBinding::new("ctrl-space", input::ShowCompletions, Some(EDITOR)),
+  ]);
+  bind_scroll_keys(PREVIEW_KEYS, cx);
+}
+
+/// Image windows.
+fn bind_image_keys(cx: &mut App) {
+  use gpui_kit::component::input;
+
+  cx.bind_keys([
+    KeyBinding::new(primary!("z"), input::Undo, Some("ImageView")),
+    KeyBinding::new(primary!("shift-z"), input::Redo, Some("ImageView")),
+    KeyBinding::new(primary!("c"), input::Copy, Some(IMAGE_KEYS)),
+    KeyBinding::new(primary!("shift-s"), actions::Export, Some("ImageView")),
+    KeyBinding::new(primary!("l"), actions::RotateLeft, Some("ImageView")),
+    KeyBinding::new(primary!("r"), actions::RotateRight, Some("ImageView")),
+    KeyBinding::new("left", actions::ImageLeft, Some(IMAGE_KEYS)),
+    KeyBinding::new("right", actions::ImageRight, Some(IMAGE_KEYS)),
+    KeyBinding::new("up", actions::ImageUp, Some(IMAGE_KEYS)),
+    KeyBinding::new("down", actions::ImageDown, Some(IMAGE_KEYS)),
+    KeyBinding::new("space", actions::ToggleAnimation, Some(IMAGE_KEYS)),
+  ]);
+}
+
+/// PDF windows. The pages scroll with the same keys as the Markdown preview.
+fn bind_pdf_keys(cx: &mut App) {
+  use gpui_kit::component::input;
+
+  cx.bind_keys([
+    KeyBinding::new(primary!("alt-g"), actions::GoToPage, Some("PdfView")),
+    KeyBinding::new(primary!("a"), input::SelectAll, Some(PDF_KEYS)),
+    KeyBinding::new(primary!("c"), input::Copy, Some(PDF_KEYS)),
+    KeyBinding::new(primary!("shift-m"), actions::ConvertToMarkdown, Some("PdfView")),
+    KeyBinding::new(primary!("shift-p"), actions::PdfPages, Some("PdfView")),
+    KeyBinding::new("left", actions::ScrollLeft, Some(PDF_KEYS)),
+    KeyBinding::new("right", actions::ScrollRight, Some(PDF_KEYS)),
+  ]);
+  bind_scroll_keys(PDF_KEYS, cx);
+}
+
+/// The keys that scroll a document being read.
+fn bind_scroll_keys(context: &str, cx: &mut App) {
+  let context = Some(context);
+  cx.bind_keys([
+    KeyBinding::new("up", actions::ScrollLineUp, context),
+    KeyBinding::new("down", actions::ScrollLineDown, context),
+    KeyBinding::new("pageup", actions::ScrollPageUp, context),
+    KeyBinding::new("pagedown", actions::ScrollPageDown, context),
+    KeyBinding::new("shift-space", actions::ScrollPageUp, context),
+    KeyBinding::new("space", actions::ScrollPageDown, context),
+    KeyBinding::new("home", actions::ScrollToTop, context),
+    KeyBinding::new("end", actions::ScrollToBottom, context),
+    KeyBinding::new("ctrl-home", actions::ScrollToTop, context),
+    KeyBinding::new("ctrl-end", actions::ScrollToBottom, context),
+    KeyBinding::new("escape", gpui_kit::component::input::Escape, context),
+  ]);
+  #[cfg(target_os = "macos")]
+  cx.bind_keys([
+    KeyBinding::new("cmd-up", actions::ScrollToTop, context),
+    KeyBinding::new("cmd-down", actions::ScrollToBottom, context),
   ]);
 }
 
@@ -678,7 +762,7 @@ fn start_open_request_listener(paths: &[PathBuf], cx: &mut App) -> bool {
         loop {
           match listener.accept() {
             Ok(incoming) => {
-              if tx.send_blocking(incoming.take()).is_err() {
+              if tx.send_blocking(incoming).is_err() {
                 break;
               }
             },
@@ -707,7 +791,7 @@ fn start_open_request_listener(paths: &[PathBuf], cx: &mut App) -> bool {
   clippy::needless_pass_by_ref_mut,
   reason = "GPUI schedules work from a mutable application callback"
 )]
-fn pump_open_requests(rx: async_channel::Receiver<Vec<PathBuf>>, cx: &mut App) {
+fn pump_open_requests(rx: async_channel::Receiver<ipc::Incoming>, cx: &mut App) {
   cx.spawn(async move |cx| {
     loop {
       let received = cx
@@ -716,13 +800,21 @@ fn pump_open_requests(rx: async_channel::Receiver<Vec<PathBuf>>, cx: &mut App) {
           async move { rx.recv().await }
         })
         .await;
-      let Ok(paths) = received else {
+      let Ok(incoming) = received else {
         break;
       };
-      cx.update(|cx| apply_open_request(paths, cx));
+      cx.update(|cx| receive_open_request(incoming, cx));
     }
   })
   .detach();
+}
+
+fn receive_open_request(incoming: ipc::Incoming, cx: &mut App) {
+  // A request that arrives after the quit snapshot can't be drained or
+  // restored. Withhold the acknowledgement so the sender opens it instead.
+  if !cx.global::<QuitInProgress>().0 {
+    apply_open_request(incoming.take(), cx);
+  }
 }
 
 fn main() {
@@ -733,24 +825,61 @@ fn main() {
   run_app(paths);
 }
 
+/// About and Help use the package metadata. About stays offline until the link is clicked.
+fn show_about(window: &mut Window, cx: &mut App) {
+  let answer = window.prompt(
+    gpui_kit::PromptLevel::Info,
+    concat!("OpenIt ", env!("CARGO_PKG_VERSION")),
+    Some(concat!(
+      "License: ",
+      env!("CARGO_PKG_LICENSE"),
+      "\n",
+      env!("CARGO_PKG_REPOSITORY")
+    )),
+    &["Close", "Open Project Page"],
+    cx,
+  );
+  cx.spawn(async move |cx| {
+    if answer.await == Ok(1) {
+      cx.update(|cx| cx.open_url(env!("CARGO_PKG_REPOSITORY")));
+    }
+  })
+  .detach();
+}
+
+fn attach_shell_actions(cx: &mut App) {
+  cx.on_action(|_: &actions::About, cx| window::with_window(cx, show_about));
+  cx.on_action(|_: &actions::OpenHelp, cx| cx.open_url(concat!(env!("CARGO_PKG_REPOSITORY"), "#readme")));
+  cx.on_action(|_: &actions::ReportIssue, cx| cx.open_url(concat!(env!("CARGO_PKG_REPOSITORY"), "/issues/new")));
+  cx.on_action(|_: &actions::OpenSettings, cx| SettingsStore::open(cx));
+  cx.on_action(|action: &actions::OpenRecent, cx| window::open_recent(action.path.clone(), cx));
+  cx.on_action(|_: &actions::ClearRecent, cx| app_state::clear_recent(cx));
+  cx.on_action(|_: &actions::ToggleAutosave, cx| {
+    SettingsStore::update(cx, |settings| settings.autosave = !settings.autosave);
+  });
+  cx.on_action(|_: &actions::ToggleWrapCode, cx| {
+    SettingsStore::update(cx, |settings| settings.wrap_code = !settings.wrap_code);
+  });
+  #[cfg(target_os = "macos")]
+  {
+    cx.on_action(|_: &actions::HideApp, cx| cx.hide());
+    cx.on_action(|_: &actions::HideOthers, cx| cx.hide_other_apps());
+    cx.on_action(|_: &actions::ShowAllApps, cx| cx.unhide_other_apps());
+  }
+}
+
 fn attach_app_handlers(cx: &mut App) {
   bind_keys(cx);
+  attach_shell_actions(cx);
   menus::install(cx);
   install_app_settings_observer(cx);
   cx.set_global(PendingCleanups::default());
   cx.set_global(QuitInProgress::default());
   cx.set_global(QuitCommitted::default());
   let on_quit = cx.on_app_quit(|cx| {
-    // Runs for every quit, including a Cmd+Q the platform handles itself, so
-    // an image turn waiting on its debounce still reaches the file.
-    let writes = flush_pending_image_writes(cx);
+    crate::app_state::flush(cx);
     let cleanups = cx.update_global::<PendingCleanups, _>(|pending, _| std::mem::take(&mut pending.0));
     async move {
-      for write in writes {
-        if let Err(error) = write.await {
-          tracing::error!(%error, "an image edit could not be written before quitting");
-        }
-      }
       for cleanup in cleanups {
         cleanup.await;
       }
@@ -763,7 +892,7 @@ fn attach_app_handlers(cx: &mut App) {
   cx.on_action(|action: &actions::SetDiffLayout, cx| handle_set_diff_layout(action, cx));
   cx.on_action(|_: &actions::ToggleAlwaysShowStatusBar, cx| handle_toggle_always_show_status_bar(cx));
   cx.on_action(|_: &actions::OpenFile, cx| handle_open_file(cx));
-  cx.on_action(|_: &actions::NewFromClipboard, cx| handle_new_from_clipboard(cx));
+  cx.on_action(|_: &actions::NewFromClipboard, cx| cx.defer(handle_new_from_clipboard));
   cx.on_action(|_: &actions::CheckForUpdates, cx| crate::updater::check_from_menu(cx));
   #[cfg(target_os = "macos")]
   cx.on_action(|_: &actions::InstallCommandLineTools, cx| cli_install::open_window(cx));
@@ -795,14 +924,7 @@ fn run_app(paths: Vec<PathBuf>) {
   app.run(move |cx| {
     gpui_kit::init(cx);
     let settings_path = Settings::default_path();
-    let settings = settings_path.as_deref().map_or_else(Settings::default, |path| {
-      Settings::load(path).unwrap_or_else(|error| {
-        tracing::error!(%error, "settings unreadable; using defaults");
-        Settings::default()
-      })
-    });
-    cx.set_global(AppSettings(settings));
-    cx.set_global(SettingsStore::new(settings_path.clone()));
+    SettingsStore::load(settings_path.clone(), cx);
     cx.set_global(theme::ThemeDirs {
       user: dirs::config_dir().map(|path| path.join("openit").join("themes")),
     });
@@ -821,6 +943,7 @@ fn run_app(paths: Vec<PathBuf>) {
     }
     cx.set_app_identity("com.openit.app", "OpenIt");
     cx.set_global(crate::updater::UpdaterState::default());
+    crate::app_state::init(openit_core::app_state::AppState::default_path(), cx);
     attach_app_handlers(cx);
     let store = open_recovery_store();
     cx.set_global(Recovery(store.clone()));
@@ -850,11 +973,7 @@ fn run_app(paths: Vec<PathBuf>) {
       }
     }
     cx.activate(true);
-    match reqwest_client::ReqwestClient::user_agent(&format!("openit/{}", env!("CARGO_PKG_VERSION"))) {
-      Ok(client) => cx.set_http_client(Arc::new(client)),
-      Err(error) => tracing::error!(%error, "could not initialize HTTP client; using default client"),
-    }
-    cx.set_global(Fetcher(Arc::new(HttpFetcher::new(cx.http_client()))));
+    cx.set_global(Fetcher(Arc::new(HttpFetcher::new())));
     if let Some(path) = settings_path {
       watch_settings(path, cx);
     }

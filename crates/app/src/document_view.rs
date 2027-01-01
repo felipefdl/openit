@@ -1,7 +1,20 @@
+#[cfg(test)]
+mod command_tests;
+mod commands;
+#[cfg(test)]
+mod lifecycle_tests;
+mod markdown;
+mod navigation;
+mod pictures;
+mod position;
+#[cfg(test)]
+mod reading_tests;
+mod saving;
+mod typography;
+
 use crate::actions::{
-  CloseWindow, CodeFont, ColorTheme, Find, GoToFile, NextMatch, PreviewBottom, PreviewLineDown, PreviewLineUp,
-  PreviewPageDown, PreviewPageUp, PreviewTop, PreviousMatch, Save, SelectNextOccurrence, ShowChanges, ToggleMode,
-  UiFont,
+  CloseWindow, CodeFont, ColorTheme, Find, GoToFile, NextMatch, PreviousMatch, ScrollLineDown, ScrollLineUp,
+  ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, ShowChanges, ToggleMode, UiFont,
 };
 use crate::drop::{apply_external_paths, external_paths_ring};
 use crate::find_bar::{FindBar, FindBarEvent};
@@ -18,24 +31,23 @@ use crate::status_pickers::{
 };
 use crate::theme::{ActivePalette, hsla, observe_appearance};
 use crate::theme_picker::{ThemePicker, ThemePickerEvent};
-use crate::title_bar::{file_name, toolbar_button, tooltip};
+use crate::title_bar::{file_name, title_bar, toolbar_button, tooltip};
 use crate::updater::dialog::{UpdateEvent, UpdateView};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::{Diff, DiffFile, DiffMode, DiffState};
 use gpui_kit::component::highlighter::{Diagnostic, DiagnosticSeverity};
-use gpui_kit::component::input::{Editor, EditorState, InputEvent, RopeExt, TabSize};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, RopeExt, SelectNextOccurrence, TabSize};
 use gpui_kit::component::text::{
   RangeHighlight, RenderedText, SelectionFormat, TextView, TextViewState, TextViewStyle,
 };
-use gpui_kit::component::{ActiveTheme, Icon, IconName, TitleBar};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable as _};
 use gpui_kit::prelude::{FluentBuilder, InteractiveElement, StatefulInteractiveElement};
 use gpui_kit::{
-  AnyElement, App, AppContext, ClickEvent, Context, Entity, ExternalPaths, FocusHandle, Focusable, IntoElement,
-  KeyDownEvent, MouseButton, ParentElement, PathPromptOptions, PromptLevel, Render, SharedString, Styled, Subscription,
-  Task, Window, div,
+  AnyElement, App, AppContext, Context, Entity, ExternalPaths, Focusable, IntoElement, KeyDownEvent, MouseButton,
+  ParentElement, PathPromptOptions, PromptLevel, Render, SharedString, Styled, Subscription, Task, Window, div,
 };
 use openit_core::document::{Loaded, Revision, Snapshot};
 use openit_core::kind::DocumentKind;
-use openit_core::occurrence;
 use openit_core::recovery::Draft;
 use openit_core::resource::DomainFamily;
 use openit_core::schema::{self, JsonFamily};
@@ -112,10 +124,10 @@ enum PreviewScroll {
   Top,
   Bottom,
 }
-/// One arrow-key step of the preview, in logical pixels.
-const PREVIEW_LINE: f32 = 48.;
+/// One arrow-key step in a reading surface, in logical pixels.
+pub(crate) const SCROLL_LINE: f32 = 48.;
 /// What a page step keeps of the previous screen, in logical pixels.
-const PREVIEW_PAGE_OVERLAP: f32 = 48.;
+pub(crate) const PAGE_OVERLAP: f32 = 48.;
 /// How long a preview reveal gets to scroll before the find bar's margin is applied to it.
 const PREVIEW_REVEAL_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
 /// Editor line height assumed before its first layout, for the find bar's reveal margin.
@@ -143,6 +155,7 @@ enum Overlay {
   Language(Entity<LanguagePicker>),
   Schema(Entity<SchemaPicker>),
   GoToLine(Entity<GoToLine>),
+  Heading(Entity<crate::heading_picker::HeadingPicker>),
   Nearby(Entity<NearbyPicker>),
   Updates(Entity<UpdateView>),
 }
@@ -154,6 +167,7 @@ impl Overlay {
       Self::Language(view) => view.clone().into_any_element(),
       Self::Schema(view) => view.clone().into_any_element(),
       Self::GoToLine(view) => view.clone().into_any_element(),
+      Self::Heading(view) => view.clone().into_any_element(),
       Self::Nearby(view) => view.clone().into_any_element(),
       Self::Updates(view) => view.clone().into_any_element(),
     }
@@ -196,26 +210,29 @@ struct Changes {
   showing: bool,
 }
 
-/// Cmd/Ctrl+D progress: the selection the run started from and the occurrence
-/// it added last. Valid while that selection stays active and the text is
-/// unchanged.
-struct OccurrenceRun {
-  origin: Range<usize>,
-  last: Range<usize>,
-  /// Started from a bare caret, so only whole words match.
-  whole_word: bool,
-  revision: Revision,
+/// Replacing or dismissing the notice cancels its timer, never a later message.
+struct DocumentNotice {
+  message: SharedString,
+  path: Option<PathBuf>,
+  _timer: Option<Task<()>>,
 }
 
 pub struct DocumentView {
+  notice: Option<DocumentNotice>,
+  reported_dirty: Option<bool>,
+  typography: typography::Typography,
   pub(crate) session: DocumentSession,
   mode: Mode,
-  focus: FocusHandle,
   pub(crate) initial_text: Option<Rope>,
   pending_cursor: Option<usize>,
   pub(crate) editor: Option<Entity<EditorState>>,
   preview: Option<Entity<TextViewState>>,
+  preview_extensions: std::cell::OnceCell<gpui_kit::component::text::MarkdownExtensions>,
   preview_revision: Option<Revision>,
+  pending_top: Option<usize>,
+  /// The passage the preview is moving to the top, until it has painted there.
+  settling_top: Option<usize>,
+  outline_task: Option<Task<()>>,
   preview_observation: Option<Subscription>,
   editor_subscription: Option<Subscription>,
   /// Keeps the editor search panel from re-selecting a query as it is typed.
@@ -250,8 +267,6 @@ pub struct DocumentView {
   find_searched: Option<RenderedText>,
   /// Pending correction that lifts a preview match out from under the find bar.
   find_reveal_task: Option<Task<()>>,
-  /// The running Cmd/Ctrl+D selection, if any.
-  occurrence_run: Option<OccurrenceRun>,
   /// What the permission bar is asking.
   permission_prompt: PermissionPrompt,
   /// Highlighting language chosen from the status bar, over the detected one.
@@ -278,17 +293,23 @@ impl DocumentView {
     DocumentImageCache::observe_release(&image_cache, &*cx);
     let schema_cache = DocumentSchemaCache::new(requests.clone(), cx);
     let mut view = Self {
+      notice: None,
+      reported_dirty: None,
+      typography: typography::Typography::current(cx),
       session,
       mode: match (kind, cx.global::<AppSettings>().0.markdown_mode) {
         (DocumentKind::Markdown, MarkdownMode::Preview) => Mode::Preview,
         _ => Mode::Edit,
       },
-      focus: cx.focus_handle(),
       initial_text: Some(Rope::from(text)),
       pending_cursor: None,
       editor: None,
       preview: None,
+      preview_extensions: std::cell::OnceCell::new(),
       preview_revision: None,
+      pending_top: None,
+      settling_top: None,
+      outline_task: None,
       preview_observation: None,
       editor_subscription: None,
       editor_search_observation: None,
@@ -318,7 +339,6 @@ impl DocumentView {
       find_current: None,
       find_searched: None,
       find_reveal_task: None,
-      occurrence_run: None,
       permission_prompt: PermissionPrompt::Families,
       language_override: None,
       embedded: false,
@@ -344,28 +364,26 @@ impl DocumentView {
       cx.notify();
     }));
     view.appearance_observation = Some(observe_appearance(window));
-    view.session.settings_observation = Some(cx.observe_global_in::<AppSettings>(window, |this, window, cx| {
-      this.session.schedule_autosave(cx);
-      this.image_cache.update(cx, |cache, cx| cache.retry_all(window, cx));
-      this.schema_cache.update(cx, |cache, cx| cache.retry_all(window, cx));
-      if this.json_family().is_some() {
-        this.start_schema_validation(window, cx);
-      }
-      this.match_diff_layout(window, cx);
-      cx.notify();
-    }));
+    view.session.settings_observation = Some(cx.observe_global_in::<AppSettings>(window, Self::settings_changed));
     view.settings_store_observation = Some(cx.observe_global::<SettingsStore>(|_, cx| cx.notify()));
     view.session.start_watch(window, cx);
     view.start_changes(window, cx);
-    if view.mode == Mode::Preview {
-      window.focus(&view.focus, cx);
-    } else {
-      let editor = view.ensure_editor(window, cx);
-      editor.update(cx, |state, cx| state.focus(window, cx));
-    }
+    view.focus_surface(window, cx);
     view.begin_schema(window, cx);
     Self::install_close_guard(window, cx);
     view
+  }
+
+  fn settings_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    self.update_typography(window, cx);
+    self.session.schedule_autosave(cx);
+    self.image_cache.update(cx, |cache, cx| cache.retry_all(window, cx));
+    self.schema_cache.update(cx, |cache, cx| cache.retry_all(window, cx));
+    if self.json_family().is_some() {
+      self.start_schema_validation(window, cx);
+    }
+    self.match_diff_layout(window, cx);
+    cx.notify();
   }
 
   /// Apply queued permission answers until the queue stays empty.
@@ -441,6 +459,8 @@ impl DocumentView {
   pub fn from_clipboard(draft: Draft, kind: DocumentKind, window: &mut Window, cx: &mut Context<Self>) -> Self {
     let mut view = Self::restore(draft, kind, window, cx);
     view.session.restored = false;
+    view.session.checkpoint_revision = None;
+    view.session.schedule_checkpoint(cx);
     view
   }
   /// Open a document that another view hosts: it draws its own body, status
@@ -469,7 +489,12 @@ impl DocumentView {
         let editor = self.ensure_editor(window, cx);
         editor.update(cx, |state, cx| state.focus(window, cx));
       },
-      (Mode::Preview, _) => window.focus(&self.focus, cx),
+      (Mode::Preview, _) => {
+        if let Some(preview) = self.ensure_preview(cx) {
+          let focus = preview.read(cx).focus_handle().clone();
+          window.focus(&focus, cx);
+        }
+      },
     }
   }
 
@@ -478,6 +503,31 @@ impl DocumentView {
   }
   pub(crate) fn path(&self) -> &Path {
     &self.session.path
+  }
+  pub(crate) fn show_confirmation(&mut self, message: SharedString, cx: &mut Context<Self>) {
+    let timer = cx.spawn(async move |view, cx| {
+      cx.background_executor().timer(crate::window::SAVED_NOTICE).await;
+      let _ = view.update(cx, |view, cx| {
+        view.notice = None;
+        cx.notify();
+      });
+    });
+    self.notice = Some(DocumentNotice { message, path: None, _timer: Some(timer) });
+    cx.notify();
+  }
+
+  /// Show a dismissible message in either mode, optionally linking to a file.
+  pub(crate) fn show_notice(&mut self, text: SharedString, reveal: Option<PathBuf>, cx: &mut Context<Self>) {
+    self.notice = Some(DocumentNotice {
+      message: text,
+      path: reveal,
+      _timer: None,
+    });
+    cx.notify();
+  }
+  #[cfg(test)]
+  pub(crate) fn notice(&self) -> Option<&str> {
+    self.notice.as_ref().map(|notice| notice.message.as_ref())
   }
   /// Run the dirty-close prompt if needed, then `on_ready`. Cancel leaves the buffer.
   pub(crate) fn confirm_leave(
@@ -504,18 +554,21 @@ impl DocumentView {
     );
     self.session.prompt_task = Some(cx.spawn_in(window, async move |this, cx| match answer.await {
       Ok(0) => {
-        let drained = this.update_in(cx, |this, _window, cx| {
+        let save = this.update_in(cx, |this, window, cx| {
           this.session.prompt = None;
           this.session.close_prompt_pending = false;
-          DocumentSession::write_view(this, false, cx);
-          this.session.chain_drained(cx)
+          this.begin_save(window, cx)
         });
-        let Ok(drained) = drained else {
+        let Ok(save) = save else { return };
+        if !save.await {
+          return;
+        }
+        let Ok(drained) = this.update(cx, |this, cx| this.session.chain_drained(cx)) else {
           return;
         };
         drained.await;
         let _ = this.update_in(cx, |this, window, cx| {
-          if this.is_dirty() || this.session.last_error.is_some() {
+          if this.is_dirty() || this.external_change() || this.session.last_error.is_some() {
             return;
           }
           on_ready(window, cx);
@@ -541,7 +594,7 @@ impl DocumentView {
   pub fn is_dirty(&self) -> bool {
     self.session.is_dirty()
   }
-  const fn source_status(&self) -> Option<&'static str> {
+  fn source_status(&self) -> Option<&'static str> {
     self.session.source_status()
   }
   pub fn last_error(&self) -> Option<&str> {
@@ -566,42 +619,6 @@ impl DocumentView {
   }
   pub fn snapshot(&self, cx: &App) -> Option<Snapshot> {
     self.session.snapshot(self.buffer_text(cx))
-  }
-  pub(crate) const fn invalidate_preview(&mut self) {
-    self.preview_revision = None;
-  }
-  pub fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
-    if self.session.closing || self.session.prompt.is_some() || self.session.close_prompt_pending {
-      return;
-    }
-    if self.session.saving {
-      self.session.pending_save = true;
-      return;
-    }
-    if self.session.external_change {
-      self.session.close_prompt_pending = false;
-      self.session.prompt = Some(PromptKind::Overwrite);
-      let answer = window.prompt(
-        PromptLevel::Warning,
-        &format!("{} changed on disk", self.title()),
-        Some("Saving replaces the version on disk with this window's text."),
-        &["Overwrite", "Cancel"],
-        cx,
-      );
-      self.session.prompt_task = Some(cx.spawn_in(window, async move |this, cx| {
-        let response = answer.await;
-        let _ = this.update_in(cx, |this, _, cx| {
-          this.session.prompt = None;
-          if response == Ok(0) {
-            DocumentSession::write_view(this, true, cx);
-          } else {
-            DocumentSession::abandon_close(this, &*cx);
-          }
-        });
-      }));
-      return;
-    }
-    DocumentSession::write_view(self, false, cx);
   }
   pub fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
     self.request_close_decision(window, cx).detach();
@@ -636,13 +653,17 @@ impl DocumentView {
     let (decided, decision) = async_channel::bounded(1);
     self.session.prompt_task = Some(cx.spawn_in(window, async move |this, cx| {
       let proceed = match answer.await {
-        Ok(0) => this
-          .update_in(cx, |this, window, cx| {
+        Ok(0) => {
+          let save = this.update_in(cx, |this, window, cx| {
             this.session.prompt = None;
             this.session.close_prompt_pending = false;
-            DocumentSession::save_then_close(this, window, cx);
-          })
-          .is_ok(),
+            DocumentSession::save_then_close(this, window, cx)
+          });
+          match save {
+            Ok(save) => save.await,
+            Err(_) => false,
+          }
+        },
         Ok(1) => this
           .update_in(cx, |this, _window, cx| {
             this.session.prompt = None;
@@ -670,7 +691,7 @@ impl DocumentView {
     self.request_close(window, cx);
   }
   fn install_close_guard(window: &Window, cx: &Context<Self>) {
-    // Weak: the platform window outlives the close in gpui-pre, and a strong entity here would keep the document alive with it.
+    // The platform can retain this callback after closing the window. Don't retain the document with it.
     let entity = cx.entity().downgrade();
     window.on_window_should_close(cx, move |window, cx| {
       entity
@@ -808,7 +829,7 @@ impl DocumentView {
   }
   /// Whether the file changed on disk while this buffer had unsaved edits.
   pub const fn external_change(&self) -> bool {
-    self.session.external_change
+    self.session.conflict.is_some()
   }
   /// Whether this view has completed its durable close decision.
   pub const fn close_decided(&self) -> bool {
@@ -823,20 +844,19 @@ impl DocumentView {
       return editor.clone();
     }
     let text = self.initial_text.take().map_or_default(|rope| rope_to_string(&rope));
-    let language = Some(self.language());
+    let language = self.language();
+    let tab = typography::indentation(language, &text);
     let family = self.json_family();
     let cache = self.schema_cache.clone();
     let editor = cx.new(|cx| {
       let mut state = EditorState::new(window, cx)
         .line_number(true)
-        .soft_wrap(self.is_markdown())
-        .tab_size(TabSize { tab_size: 2, hard_tabs: false })
+        .soft_wrap(self.typography.wraps(language))
+        .tab_size(tab)
         // OpenIt's find bar drives the search; the editor's own panel stays hidden.
         .searchable(false)
         .default_value(text);
-      if let Some(name) = language {
-        state = state.language(name);
-      }
+      state = state.language(language);
       if let Some(family) = family {
         schema_complete::install(&mut state, cache, family);
         state.refresh(cx);
@@ -854,6 +874,7 @@ impl DocumentView {
         if this.session.suppress_next_change {
           this.session.suppress_next_change = false;
         } else {
+          this.notice = None;
           this.session.revision = this.session.revision.next();
           this.session.schedule_checkpoint(cx);
           this.session.schedule_autosave(cx);
@@ -1048,6 +1069,11 @@ impl DocumentView {
       return;
     }
     self.language_override = Some(name);
+    self.apply_language(window, cx);
+  }
+
+  fn apply_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    let name = self.language();
     if let Some(patch) = self.changes.as_ref().map(|changes| changes.patch.clone()) {
       self.apply_changes(Some(patch), window, cx);
     }
@@ -1058,7 +1084,9 @@ impl DocumentView {
     if let Some(editor) = &self.editor {
       editor.update(cx, |state, cx| {
         state.set_highlighter(name, cx);
-        state.set_soft_wrap(is_markdown, window, cx);
+        state.set_soft_wrap(self.typography.wraps(name), window, cx);
+        let sample = state.text().chunks().next().unwrap_or_default();
+        state.set_tab_size(typography::indentation(name, sample), cx);
       });
     }
     if self.mode == Mode::Edit {
@@ -1138,19 +1166,13 @@ impl DocumentView {
     // The find bar belongs to the surface it searches; it closes before the switch, while that
     // surface still knows the strip to give back.
     self.dismiss_find(window, cx);
-    let mode = match self.mode {
-      Mode::Preview => {
-        let editor = self.ensure_editor(window, cx);
-        editor.update(cx, |state, cx| state.focus(window, cx));
-        Mode::Edit
-      },
-      Mode::Edit => {
-        window.focus(&self.focus, cx);
-        Mode::Preview
-      },
+    self.pending_top = self.reading_position(cx);
+    self.mode = match self.mode {
+      Mode::Preview => Mode::Edit,
+      Mode::Edit => Mode::Preview,
     };
-    self.mode = mode;
-    let markdown_mode = match mode {
+    self.focus_surface(window, cx);
+    let markdown_mode = match self.mode {
       Mode::Preview => MarkdownMode::Preview,
       Mode::Edit => MarkdownMode::Edit,
     };
@@ -1167,20 +1189,23 @@ impl DocumentView {
       find.update(cx, |find, cx| find.focus(window, cx));
       return;
     }
-    let bar = if self.mode == Mode::Edit {
-      let editor = self.ensure_editor(window, cx);
-      let selected = editor.read(cx).selected_text().to_string();
-      // A selection within one line seeds the query, as the editor's own panel did.
-      let seed = if selected.contains('\n') {
-        String::new()
-      } else {
-        selected
-      };
-      self.find_query.clone_from(&seed);
-      cx.new(|cx| FindBar::for_editor(&seed, false, window, cx))
-    } else {
-      cx.new(|cx| FindBar::new(window, cx).in_corner())
+    let selection = match self.mode {
+      Mode::Edit => Some(self.ensure_editor(window, cx).read(cx).selected_text().to_string()),
+      Mode::Preview => self.preview.as_ref().and_then(|preview| {
+        let state = preview.read(cx);
+        let selection = state.selected_source_range()?;
+        let rendered = state.rendered_text();
+        let range = rendered.range_for_source(selection)?;
+        rendered.as_str().get(range).map(str::to_owned)
+      }),
     };
+    if let Some(seed) = selection.filter(|seed| !seed.is_empty() && !seed.contains(['\n', '\r'])) {
+      self.find_query = seed;
+    }
+    let bar = cx.new(|cx| match self.mode {
+      Mode::Edit => FindBar::for_editor(&self.find_query, false, window, cx),
+      Mode::Preview => FindBar::for_preview(&self.find_query, window, cx),
+    });
     self.find_subscription =
       Some(
         cx.subscribe_in(&bar, window, |view, _, event: &FindBarEvent, window, cx| match event {
@@ -1198,7 +1223,7 @@ impl DocumentView {
       );
     self.find = Some(bar);
     self.fit_find_margin(window, cx);
-    if self.mode == Mode::Edit && !self.find_query.is_empty() {
+    if !self.find_query.is_empty() {
       self.run_find(cx);
     }
     cx.notify();
@@ -1217,18 +1242,17 @@ impl DocumentView {
 
   fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
     self.dismiss_find(window, cx);
-    match (&self.mode, &self.editor) {
-      (Mode::Edit, Some(editor)) => editor.update(cx, |state, cx| state.focus(window, cx)),
-      _ => window.focus(&self.focus, cx),
-    }
+    self.focus_surface(window, cx);
     cx.notify();
   }
 
   /// Drop the find bar, its matches, and their highlights.
   fn dismiss_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-    self.find = None;
+    if let Some(bar) = self.find.take() {
+      // Closing before the debounce expires must keep the last keystroke.
+      self.find_query = bar.read(cx).query(cx);
+    }
     self.find_subscription = None;
-    self.find_query.clear();
     self.find_matches.clear();
     self.find_current = None;
     self.find_searched = None;
@@ -1290,9 +1314,18 @@ impl DocumentView {
     };
     let text = preview.read(cx).rendered_text();
     self.find_matches = text_find::find(text.as_str(), &self.find_query);
+    let anchor = self
+      .reading_position(cx)
+      .and_then(|offset| text.range_for_source(offset..text.source().len()))
+      .map_or(0, |range| range.start);
+    let nearest = self
+      .find_matches
+      .iter()
+      .enumerate()
+      .min_by_key(|(_, range)| range.start.abs_diff(anchor))
+      .map(|(index, _)| index);
     self.find_searched = Some(text);
-    let first = (!self.find_matches.is_empty()).then_some(0);
-    self.set_find_current(first, cx);
+    self.set_find_current(nearest, cx);
   }
 
   /// Show the editor search's match count and position in the find bar.
@@ -1310,14 +1343,23 @@ impl DocumentView {
     let Some(editor) = self.editor.clone().filter(|_| self.mode == Mode::Edit) else {
       return;
     };
-    editor.update(cx, |state, cx| {
+    let replaced = editor.update(cx, |state, cx| {
       if all {
-        state.replace_all_search_matches(replacement, window, cx);
+        let scroll = state.scroll_offset();
+        let count = state.replace_all_search_matches(replacement, window, cx);
+        state.set_scroll_offset(scroll, cx);
+        Some(count)
       } else {
         state.replace_current_search_match(replacement, window, cx);
+        None
       }
     });
     self.sync_editor_find_count(cx);
+    if let Some(count) = replaced
+      && let Some(find) = &self.find
+    {
+      find.update(cx, |find, cx| find.set_notice(Some(format!("Replaced {count}").into()), cx));
+    }
   }
 
   /// Make `index` the current match: paint it stronger, scroll to it, and
@@ -1386,6 +1428,17 @@ impl DocumentView {
   /// Move to the next or previous match, wrapping at both ends. With nothing
   /// to step through, open the search instead.
   fn step_find(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+    if let Some(changes) = self.changes.as_ref().filter(|changes| changes.showing) {
+      changes.state.update(
+        cx,
+        if forward {
+          DiffState::next_change
+        } else {
+          DiffState::previous_change
+        },
+      );
+      return;
+    }
     if self.mode == Mode::Edit {
       if self.find.is_none() {
         self.open_find(&Find, window, cx);
@@ -1427,10 +1480,9 @@ impl DocumentView {
       return;
     };
     let list = preview.read(cx).list_state().clone();
-    let page =
-      (list.viewport_bounds().size.height - gpui_kit::px(PREVIEW_PAGE_OVERLAP)).max(gpui_kit::px(PREVIEW_LINE));
+    let page = (list.viewport_bounds().size.height - gpui_kit::px(PAGE_OVERLAP)).max(gpui_kit::px(SCROLL_LINE));
     match scroll {
-      PreviewScroll::Line(direction) => list.scroll_by(gpui_kit::px(PREVIEW_LINE) * direction),
+      PreviewScroll::Line(direction) => list.scroll_by(gpui_kit::px(SCROLL_LINE) * direction),
       PreviewScroll::Page(direction) => list.scroll_by(page * direction),
       PreviewScroll::Top => list.scroll_to(gpui_kit::ListOffset {
         item_ix: 0,
@@ -1440,22 +1492,22 @@ impl DocumentView {
     }
     cx.notify();
   }
-  fn preview_line_up(&mut self, _: &PreviewLineUp, _: &mut Window, cx: &mut Context<Self>) {
+  fn preview_line_up(&mut self, _: &ScrollLineUp, _: &mut Window, cx: &mut Context<Self>) {
     self.scroll_preview(PreviewScroll::Line(-1.), cx);
   }
-  fn preview_line_down(&mut self, _: &PreviewLineDown, _: &mut Window, cx: &mut Context<Self>) {
+  fn preview_line_down(&mut self, _: &ScrollLineDown, _: &mut Window, cx: &mut Context<Self>) {
     self.scroll_preview(PreviewScroll::Line(1.), cx);
   }
-  fn preview_page_up(&mut self, _: &PreviewPageUp, _: &mut Window, cx: &mut Context<Self>) {
+  fn preview_page_up(&mut self, _: &ScrollPageUp, _: &mut Window, cx: &mut Context<Self>) {
     self.scroll_preview(PreviewScroll::Page(-1.), cx);
   }
-  fn preview_page_down(&mut self, _: &PreviewPageDown, _: &mut Window, cx: &mut Context<Self>) {
+  fn preview_page_down(&mut self, _: &ScrollPageDown, _: &mut Window, cx: &mut Context<Self>) {
     self.scroll_preview(PreviewScroll::Page(1.), cx);
   }
-  fn preview_top(&mut self, _: &PreviewTop, _: &mut Window, cx: &mut Context<Self>) {
+  fn preview_top(&mut self, _: &ScrollToTop, _: &mut Window, cx: &mut Context<Self>) {
     self.scroll_preview(PreviewScroll::Top, cx);
   }
-  fn preview_bottom(&mut self, _: &PreviewBottom, _: &mut Window, cx: &mut Context<Self>) {
+  fn preview_bottom(&mut self, _: &ScrollToBottom, _: &mut Window, cx: &mut Context<Self>) {
     self.scroll_preview(PreviewScroll::Bottom, cx);
   }
 
@@ -1480,70 +1532,26 @@ impl DocumentView {
     }
   }
 
-  /// Add the next occurrence of the selected text as another selection,
-  /// wrapping at the end and stopping once every occurrence is selected. A
-  /// bare caret first selects the word under it; that run then matches whole
-  /// words only. From the search field, the first press selects the current
-  /// search match and moves focus to the editor, so typing edits the selections.
-  fn select_next_occurrence(&mut self, _: &SelectNextOccurrence, window: &mut Window, cx: &mut Context<Self>) {
-    if self.showing_changes() {
-      return;
-    }
-    let Some(editor) = self.editor.clone() else {
+  /// The first Cmd/Ctrl+D in Find transfers the current match to the editor.
+  /// The editor handles subsequent presses directly.
+  fn select_find_match(&mut self, _: &SelectNextOccurrence, window: &mut Window, cx: &mut Context<Self>) {
+    let Some(find) = &self.find else {
       return;
     };
-    let revision = self.session.revision;
-    if !gpui_kit::Focusable::focus_handle(editor.read(cx), cx).is_focused(window) {
-      let current_match = self.find.as_ref().and_then(|_| {
-        let matcher = &editor.read(cx).search_session().matcher;
-        matcher.current().and_then(|index| matcher.matched_ranges().get(index).cloned())
-      });
-      if let Some(found) = current_match {
-        editor.update(cx, |state, cx| {
-          state.set_selected_range(found, cx);
-          state.focus(window, cx);
-        });
-        let origin = editor.read(cx).selected_range();
-        self.occurrence_run = Some(OccurrenceRun {
-          last: origin.clone(),
-          origin,
-          whole_word: false,
-          revision,
-        });
-        return;
-      }
+    let query = find.read(cx).query(cx);
+    if self.find_query != query {
+      self.find_query = query;
+      self.run_find(cx);
     }
-    let previous = self.occurrence_run.take();
-    self.occurrence_run = editor.update(cx, |state, cx| {
-      let selected = state.selected_range();
-      let mut run = match previous.filter(|run| run.revision == revision && run.origin == selected) {
-        Some(run) => run,
-        None if selected.is_empty() => {
-          let word = occurrence::word_at(state.text(), selected.start)?;
-          state.set_selected_range(word, cx);
-          let origin = state.selected_range();
-          return Some(OccurrenceRun {
-            last: origin.clone(),
-            origin,
-            whole_word: true,
-            revision,
-          });
-        },
-        None => OccurrenceRun {
-          origin: selected.clone(),
-          last: selected,
-          whole_word: false,
-          revision,
-        },
-      };
-      let needle = state.text().slice(run.origin.clone()).to_string();
-      let found = occurrence::next_occurrence(state.text(), &needle, run.last.end, run.whole_word)
-        .filter(|found| found.end <= run.origin.start || found.start >= run.origin.end);
-      if let Some(found) = found {
-        state.add_selection(found.clone(), cx);
-        run.last = found;
+    let Some(editor) = &self.editor else {
+      return;
+    };
+    editor.update(cx, |state, cx| {
+      let matcher = &state.search_session().matcher;
+      if let Some(found) = matcher.matched_ranges().get(matcher.current_match_index()) {
+        state.set_selected_range(found.clone(), cx);
+        state.focus(window, cx);
       }
-      Some(run)
     });
   }
 
@@ -1554,6 +1562,7 @@ impl DocumentView {
   fn answer_always(&mut self, cx: &mut Context<Self>) {
     self.permission_prompt = PermissionPrompt::Families;
     self.requests.update(cx, PermissionRequests::answer_always);
+    self.show_notice("Turn this off in Settings... in the OpenIt menu.".into(), None, cx);
   }
 
   /// "Not now": stop asking for the pending families in this document. Their
@@ -1601,12 +1610,13 @@ impl DocumentView {
     let mut source = String::with_capacity(snapshot.text.len().saturating_add(PREVIEW_SPACER.len()));
     source.extend(snapshot.text.chunks());
     source.push_str(PREVIEW_SPACER);
+    self.image_cache.update(cx, |cache, _| cache.forget_failures());
     let preview = match &self.preview {
       Some(preview) => {
         preview.update(cx, |state, cx| state.set_text(&source, cx));
         preview.clone()
       },
-      None => cx.new(|cx| TextViewState::markdown(&source, cx)),
+      None => cx.new(|cx| TextViewState::markdown(&source, cx).hit_testable(true)),
     };
     if self.preview_observation.is_none() {
       // A reparse changes the rendered text, so an open find searches again.
@@ -1718,7 +1728,6 @@ impl DocumentView {
   )]
   /// Native-looking title bar: title beside the traffic lights, document actions on the right.
   fn render_title_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
-    let theme = cx.theme();
     let title = file_name(
       self.title(),
       self.is_dirty(),
@@ -1733,6 +1742,9 @@ impl DocumentView {
       // them and macOS zooms the window on the second one.
       .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
       .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+    if self.showing_changes() {
+      actions = actions.child(Self::change_controls(cx));
+    }
     if self.changes.is_some() {
       let tip = if self.showing_changes() {
         "Hide Changes"
@@ -1765,7 +1777,7 @@ impl DocumentView {
     }
     // The theme picker lives in View > Color Theme... and Cmd+K Cmd+T.
     // Match the document surface and remove the component's default divider.
-    TitleBar::new().border_0().bg(theme.background).child(
+    title_bar(cx).child(
       div()
         .flex()
         .items_center()
@@ -1782,30 +1794,61 @@ impl DocumentView {
   fn caret_readout(&self) -> Option<Entity<CursorStatus>> {
     self.cursor_status_view.as_ref().filter(|_| self.shows_editor()).cloned()
   }
-  fn settings_error_message(cx: &App) -> Option<String> {
-    cx.try_global::<SettingsStore>()
-      .and_then(|store| store.last_error())
-      .map(|error| format!("Settings could not be saved: {error}"))
-  }
-  /// Whether the status bar carries a warning or an error the reader must see.
-  fn status_bar_reports_a_problem(&self, cx: &App) -> bool {
-    (self.external_change() && self.source_status().is_some())
-      || self.last_error().is_some()
-      || Self::settings_error_message(cx).is_some()
-  }
   /// Whether the status bar is drawn. Preview keeps the page clean by hiding it,
   /// unless the reader pinned it visible or it has a problem to report.
   fn shows_status_bar(&self, cx: &App) -> bool {
     self.shows_editor()
+      || self.typography.scale != openit_core::settings::DEFAULT_TEXT_SCALE
+      || (self.showing_changes() && self.is_dirty())
+      || (self.mode == Mode::Preview && self.image_cache.read(cx).problem().is_some())
+      || self.notice.is_some()
       || cx
         .try_global::<AppSettings>()
         .is_some_and(|settings| settings.0.always_show_status_bar)
-      || self.status_bar_reports_a_problem(cx)
+      || self.external_change()
+      || self.last_error().is_some()
   }
   /// Whether the status bar floats over the buffer. It stays in normal flow when
   /// the permission bar is up, so Allow is not covered.
   fn status_bar_overlays_the_buffer(&self, cx: &App) -> bool {
     self.shows_editor() && self.requests.read(cx).is_empty()
+  }
+  fn render_notice(&self, cx: &Context<Self>) -> impl IntoElement {
+    let row = div().flex_1().min_w_0().flex().items_center().gap_1();
+    let Some(DocumentNotice { message, path, .. }) = &self.notice else {
+      return row;
+    };
+    let message = message.clone();
+    row
+      .child(
+        div()
+          .id("notice")
+          .min_w_0()
+          .truncate()
+          .text_color(cx.theme().foreground)
+          .child(message.clone())
+          .tooltip(move |window, cx| tooltip(message.clone(), None, window, cx)),
+      )
+      .when_some(path.clone(), |row, path| {
+        row.child(
+          Button::new("notice-reveal")
+            .ghost()
+            .xsmall()
+            .label("Show File")
+            .on_click(move |_, _, cx| cx.reveal_path(&path)),
+        )
+      })
+      .child(
+        Button::new("notice-dismiss")
+          .ghost()
+          .xsmall()
+          .label("Dismiss")
+          .on_click(cx.listener(|this, _, window, cx| {
+            this.notice = None;
+            this.focus_surface(window, cx);
+            cx.notify();
+          })),
+      )
   }
   #[expect(
     clippy::needless_pass_by_ref_mut,
@@ -1814,16 +1857,7 @@ impl DocumentView {
   fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
     let theme = cx.theme();
     let language = language_label(self.language());
-    let settings_error = Self::settings_error_message(cx);
-    let segment = |id: &'static str, text: String| {
-      div()
-        .id(id)
-        .px_1()
-        .rounded_sm()
-        .cursor_pointer()
-        .hover(|s| s.bg(theme.muted))
-        .child(text)
-    };
+    let segment = |id: &'static str| Button::new(id).ghost().xsmall().tab_stop(true);
     // Over the text while editing, where a translucent bar reads well against
     // a caret and a scrolling buffer. Everywhere else it takes its own row, so
     // nothing lands underneath it, including the permission bar.
@@ -1834,8 +1868,8 @@ impl DocumentView {
       .flex_shrink_0()
       .flex()
       .items_center()
-      .gap_4()
       .h_6()
+      .gap_1()
       .px_3()
       .bg(if overlay {
         theme.background.opacity(0.92)
@@ -1845,37 +1879,63 @@ impl DocumentView {
       .text_xs()
       .text_color(theme.muted_foreground)
       .children(self.caret_readout().map(|status| {
-        div()
-          .id("status-position")
-          .px_1()
-          .rounded_sm()
-          .cursor_pointer()
-          .hover(|s| s.bg(theme.muted))
+        segment("status-position")
+          .accessibility_label("Go to Line")
+          .tooltip("Go to Line...")
           .child(status)
           .on_click(cx.listener(|this, _, window, cx| this.open_go_to_line(window, cx)))
       }))
-      .when(self.external_change(), |bar| match self.source_status() {
-        Some(message) => bar.child(div().text_color(theme.warning_foreground).child(message)),
-        None => bar,
+      .when(self.showing_changes() && self.is_dirty(), |bar| {
+        bar.child(div().text_color(theme.foreground).child("Unsaved edits are not included"))
+      })
+      .when_some(self.source_status(), |bar, message| {
+        bar.child(
+          div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_color(theme.warning)
+            .child(Icon::new(IconName::TriangleAlert).small())
+            .child(message),
+        )
       })
       .when_some(self.last_error(), |bar, error| {
-        bar.child(div().text_color(theme.danger).child(error.to_owned()))
+        let message = SharedString::from(error.to_owned());
+        bar.child(
+          div()
+            .id("file-error")
+            .min_w_0()
+            .truncate()
+            .text_color(theme.danger)
+            .child(message.clone())
+            .tooltip(move |window, cx| tooltip(message.clone(), None, window, cx)),
+        )
       })
-      .when_some(settings_error, |bar, error| {
-        bar.child(div().text_color(theme.danger).child(error))
+      .when(self.mode == Mode::Preview && self.notice.is_none(), |bar| {
+        bar.children(self.image_problem(cx))
       })
-      .child(div().flex_1())
+      .child(self.render_notice(cx))
+      .when(self.typography.scale != openit_core::settings::DEFAULT_TEXT_SCALE, |bar| {
+        bar.child(div().text_color(theme.foreground).child(format!("{}%", self.typography.scale)))
+      })
       .children(self.schema_status(cx).map(|name| {
-        segment("status-schema", name).on_click(cx.listener(|this, _, window, cx| this.open_schema_picker(window, cx)))
+        segment("status-schema")
+          .accessibility_label(format!("Choose Schema: {name}"))
+          .label(name)
+          .on_click(cx.listener(|this, _, window, cx| this.open_schema_picker(window, cx)))
       }))
       .child(
-        segment("status-language", language)
+        segment("status-language")
+          .accessibility_label(format!("Choose Language: {language}"))
+          .label(language)
           .on_click(cx.listener(|this, _, window, cx| this.open_language_picker(window, cx))),
       )
   }
   /// The editor, with the find bar floating over its top and the status bar over its bottom row.
   fn render_editor_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
     let editor = self.ensure_editor(window, cx);
+    self.restore_editor_top(window, cx);
     let reserve_status_bar = self.status_bar_overlays_the_buffer(cx);
     // The status bar floats over the bottom row, so the editor's viewport ends above it; the find
     // bar keeps revealed matches clear of itself through the editor's reveal margin instead.
@@ -1886,18 +1946,23 @@ impl DocumentView {
       .flex_1()
       .min_h_0()
       .child(
+        div().flex_1().min_h_0().when(reserve_status_bar, gpui_kit::Styled::pb_6).child(
+          Editor::new(&editor)
+            .bordered(false)
+            .size_full()
+            .text_size(cx.theme().mono_font_size * cx.global::<AppSettings>().0.text_factor()),
+        ),
+      )
+      .children(self.find.clone().map(|find| {
         div()
-          .flex_1()
-          .min_h_0()
-          .when(reserve_status_bar, gpui_kit::Styled::pb_6)
-          .child(Editor::new(&editor).bordered(false).size_full()),
-      )
-      .children(
-        self
-          .find
-          .clone()
-          .map(|find| div().absolute().top_0().left_0().right_0().child(find)),
-      )
+          .key_context("EditorFind")
+          .absolute()
+          .top_0()
+          .left_0()
+          .right_0()
+          .on_action(cx.listener(Self::select_find_match))
+          .child(find)
+      }))
       .into_any_element()
   }
   fn render_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1915,10 +1980,11 @@ impl DocumentView {
         let Some(preview) = self.ensure_preview(cx) else {
           return div().flex_1().into_any_element();
         };
+        self.restore_preview_top(&preview, window, cx);
         let palette = cx.global::<ActivePalette>().0;
         let style = TextViewStyle {
           paragraph_gap: gpui_kit::rems(1.25),
-          heading_base_font_size: gpui_kit::px(16.),
+          heading_base_font_size: gpui_kit::px(16.) * cx.global::<AppSettings>().0.text_factor(),
           ..TextViewStyle::default()
         }
         .inline_code(gpui_kit::HighlightStyle {
@@ -1954,9 +2020,6 @@ impl DocumentView {
         );
         let viewport = window.viewport_size().width;
         let preview_width = markdown_preview_width(cx.global::<AppSettings>().0.markdown_preview_width, viewport);
-        // A div, not gpui's `image_cache` element: that one skips the cache during prepaint,
-        // and inline images (`<img>` in a paragraph) lay out in prepaint, so they would fall
-        // back to gpui's global loader and treat document-relative paths as URLs.
         // The find bar floats over the top of the preview, like it does over the editor and PDFs.
         div()
           .relative()
@@ -1966,24 +2029,20 @@ impl DocumentView {
           .min_h_0()
           .child(
             div()
+              .key_context("MarkdownPreview")
+              .image_cache(self.image_cache.clone())
               .flex_1()
               .min_h_0()
-              .text_size(gpui_kit::px(16.))
+              .text_size(gpui_kit::px(16.) * cx.global::<AppSettings>().0.text_factor())
               .line_height(gpui_kit::relative(1.6))
               .child(
-                div().image_cache(self.image_cache.clone()).size_full().child(
-                  TextView::new(&preview)
-                    .style(style)
-                    .selectable(true)
-                    .scrollable(true)
-                    .px((viewport - preview_width) / 2.)
-                    .selection_format(SelectionFormat::Source)
-                    .on_link_click(|url, _event, _window, cx| {
-                      if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") {
-                        cx.open_url(url);
-                      }
-                    }),
-                ),
+                self
+                  .markdown_view(&preview, cx)
+                  .style(style)
+                  .selectable(true)
+                  .scrollable(true)
+                  .px((viewport - preview_width) / 2.)
+                  .selection_format(SelectionFormat::Source),
               ),
           )
           .children(
@@ -1996,111 +2055,13 @@ impl DocumentView {
       },
     }
   }
-  fn permission_button(
-    id: &'static str,
-    label: impl Into<SharedString>,
-    tip: Option<&'static str>,
-    hover: gpui_kit::Hsla,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    cx: &Context<Self>,
-  ) -> impl IntoElement {
-    let theme = cx.theme();
-    div()
-      .id(id)
-      .px_2()
-      .py_0p5()
-      .rounded_sm()
-      .border_1()
-      .border_color(theme.border)
-      .bg(theme.background)
-      .cursor_pointer()
-      .hover(move |style| style.bg(hover))
-      .when_some(tip, |button, tip| {
-        button.tooltip(move |window, cx| tooltip(tip.into(), None, window, cx))
-      })
-      .on_click(on_click)
-      .child(label.into())
-  }
-
-  fn render_permission_bar(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
-    let requests = self.requests.read(cx);
-    let first = requests.pending.first()?;
-    let family = first.family.clone();
-    let count = requests.pending.len();
-    let theme = cx.theme();
-    let hover = theme.accent;
-    let bar = div()
-      .flex()
-      .items_center()
-      .gap_2()
-      .h_8()
-      .px_3()
-      .border_t_1()
-      .border_color(theme.border)
-      .bg(theme.muted)
-      .text_xs();
-    if self.permission_prompt == PermissionPrompt::ConfirmAlways {
-      return Some(
-        bar
-          .child("Load remote content in every document, from any site?")
-          .child(div().flex_1())
-          .child(Self::permission_button(
-            "allow-always-cancel",
-            "Cancel",
-            None,
-            hover,
-            cx.listener(|this, _, _, cx| this.set_permission_prompt(PermissionPrompt::Families, cx)),
-            cx,
-          ))
-          .child(Self::permission_button(
-            "allow-always-confirm",
-            "Allow everywhere",
-            Some("Turn this off later with allow_remote in settings"),
-            hover,
-            cx.listener(|this, _, _, cx| this.answer_always(cx)),
-            cx,
-          )),
-      );
-    }
-    let more = if count > 1 {
-      format!(" and {} more", count - 1)
-    } else {
-      String::new()
-    };
-    let allow_family = family.clone();
-    Some(
-      bar
-        .child(format!("This document wants content from {family}{more}"))
-        .child(div().flex_1())
-        .child(Self::permission_button(
-          "decline-families",
-          "Not now",
-          Some("Keep placeholders and stop asking in this document"),
-          hover,
-          cx.listener(|this, _, _, cx| this.decline_families(cx)),
-          cx,
-        ))
-        .child(Self::permission_button(
-          "allow-family",
-          format!("Allow {family}"),
-          Some("Saved in settings; also covers its subdomains"),
-          hover,
-          cx.listener(move |this, _, _, cx| this.answer_family(allow_family.clone(), cx)),
-          cx,
-        ))
-        .child(Self::permission_button(
-          "allow-always",
-          "Always allow…",
-          Some("Allow remote content in every document"),
-          hover,
-          cx.listener(|this, _, _, cx| this.set_permission_prompt(PermissionPrompt::ConfirmAlways, cx)),
-          cx,
-        )),
-    )
-  }
 }
 impl Render for DocumentView {
   fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    if !self.embedded && self.reported_dirty != Some(self.is_dirty()) {
+      crate::window::report_document(self.session.has_path().then(|| self.path()), self.is_dirty(), window, cx);
+      self.reported_dirty = Some(self.is_dirty());
+    }
     self.schema_cache.update(cx, |cache, cx| cache.pump(window, cx));
     if self.json_family().is_some()
       && !self.schema_ask_opened
@@ -2114,32 +2075,25 @@ impl Render for DocumentView {
     }
     let shows_status_bar = self.shows_status_bar(cx);
     let theme = cx.theme();
-    div()
-      .key_context(if self.mode == Mode::Preview && !self.showing_changes() {
-        "DocumentView MarkdownPreview"
-      } else {
-        "DocumentView"
-      })
-      .track_focus(&self.focus)
+    let root = if self.embedded {
+      div()
+    } else {
+      crate::window::window_frame()
+    };
+    self
+      .commands(typography::zoom_actions(root), cx)
+      .key_context("DocumentView")
       .on_action(cx.listener(Self::toggle_mode))
+      .when(self.is_markdown(), |root| root.on_action(cx.listener(Self::go_to_heading)))
       .on_action(cx.listener(Self::toggle_changes))
       .on_action(cx.listener(Self::save))
+      .on_action(cx.listener(Self::save_as))
+      .when(self.session.has_path(), |root| root.on_action(cx.listener(Self::reveal_file)))
       .on_action(cx.listener(Self::close))
       .on_action(cx.listener(Self::open_theme_picker))
       .on_action(cx.listener(Self::open_ui_font_picker))
       .on_action(cx.listener(Self::open_code_font_picker))
       .on_action(cx.listener(Self::open_nearby_picker))
-      .on_action(cx.listener(Self::open_find))
-      // The editor leaves its own Find and Replace shortcuts to this view, which owns the find bar.
-      .on_action(cx.listener(|this, _: &gpui_kit::component::input::Search, window, cx| {
-        this.open_find(&Find, window, cx);
-      }))
-      .on_action(cx.listener(|this, _: &gpui_kit::component::input::Replace, window, cx| {
-        this.open_replace(window, cx);
-      }))
-      .on_action(cx.listener(Self::next_match))
-      .on_action(cx.listener(Self::previous_match))
-      .on_action(cx.listener(Self::select_next_occurrence))
       .on_action(cx.listener(Self::preview_line_up))
       .on_action(cx.listener(Self::preview_line_down))
       .on_action(cx.listener(Self::preview_page_up))
@@ -2163,7 +2117,9 @@ impl Render for DocumentView {
       .font_family(theme.font_family.clone())
       .text_color(theme.foreground)
       .child(gpui_kit::base::TextSelectionLayer)
-      .when(!self.embedded, |root| root.child(self.render_title_row(cx)))
+      .when(!self.embedded, |root| {
+        root.child(self.render_title_row(cx)).children(crate::settings::warning(cx))
+      })
       .child(self.render_body(window, cx))
       .children(self.render_permission_bar(cx))
       .when(shows_status_bar, |root| root.child(self.render_status_bar(cx)))
@@ -2235,7 +2191,7 @@ pub(crate) mod tests {
     cx.simulate_keystrokes("ctrl-a");
   }
 
-  fn png(width: u32, height: u32) -> Vec<u8> {
+  pub(super) fn png(width: u32, height: u32) -> Vec<u8> {
     let image = image::RgbaImage::from_pixel(width, height, image::Rgba([10, 20, 30, 255]));
     let mut output = std::io::Cursor::new(Vec::new());
     image.write_to(&mut output, image::ImageFormat::Png).unwrap();
@@ -2347,7 +2303,7 @@ pub(crate) mod tests {
       .to_vec()
   }
 
-  fn load_image(
+  pub(super) fn load_image(
     view: &Entity<DocumentView>,
     resource: Resource,
     cx: &mut VisualTestContext,
@@ -3175,7 +3131,7 @@ pub(crate) mod tests {
     assert!(!view.read_with(cx, |view, _| view.is_dirty()));
   }
 
-  /// Open `text` as a text document with Cmd+D bound the way the app binds it.
+  /// Open `text` as a text document with the application shortcuts.
   /// The returned directories must outlive the test.
   fn open_for_occurrences<'a>(
     text: &str,
@@ -3183,13 +3139,7 @@ pub(crate) mod tests {
   ) -> (Entity<DocumentView>, &'a mut VisualTestContext, [tempfile::TempDir; 2]) {
     cx.update(gpui_kit::init);
     let (store_dir, _store) = install_globals(cx);
-    cx.update(|cx| {
-      cx.bind_keys([KeyBinding::new(
-        "cmd-d",
-        crate::actions::SelectNextOccurrence,
-        Some("Input && mode == editor"),
-      )]);
-    });
+    cx.update(crate::bind_keys);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a.txt");
     fs::write(&path, text).unwrap();
@@ -3215,7 +3165,7 @@ pub(crate) mod tests {
     // The word, the two other whole-word matches, then a wrap back to the
     // first that adds nothing.
     for _ in 0..4 {
-      cx.simulate_keystrokes("cmd-d");
+      cx.simulate_keystrokes("secondary-d");
     }
     cx.simulate_input("bar");
     cx.run_until_parked();
@@ -3228,7 +3178,7 @@ pub(crate) mod tests {
     let (view, cx, _dirs) = open_for_occurrences("foo food foo", cx);
     place_selection(&view, 0..3, cx);
 
-    cx.simulate_keystrokes("cmd-d");
+    cx.simulate_keystrokes("secondary-d");
     cx.simulate_input("x");
     cx.run_until_parked();
 
@@ -3239,13 +3189,13 @@ pub(crate) mod tests {
   fn select_next_occurrence_starts_over_after_an_edit(cx: &mut TestAppContext) {
     let (view, cx, _dirs) = open_for_occurrences("ab ab ab", cx);
     place_selection(&view, 0..2, cx);
-    cx.simulate_keystrokes("cmd-d");
+    cx.simulate_keystrokes("secondary-d");
     // Retyping the same text leaves the buffer as it was but is still an edit.
     cx.simulate_input("ab");
     cx.run_until_parked();
 
     place_selection(&view, 0..2, cx);
-    cx.simulate_keystrokes("cmd-d");
+    cx.simulate_keystrokes("secondary-d");
     cx.simulate_input("Z");
     cx.run_until_parked();
 
@@ -3254,6 +3204,26 @@ pub(crate) mod tests {
       "Z Z ab",
       "the new run adds the next match, not the one after the old run"
     );
+  }
+
+  #[gpui_kit::test]
+  fn select_next_occurrence_wraps_across_chunks_and_respects_case_and_word_boundaries(cx: &mut TestAppContext) {
+    let gap = " ".repeat(4096);
+    let text = format!("café Café _café{gap}café");
+    let (view, cx, _dirs) = open_for_occurrences(&text, cx);
+    place_selection(&view, text.len()..text.len(), cx);
+    cx.simulate_keystrokes("secondary-d secondary-d");
+    cx.simulate_input("x");
+    assert_eq!(buffer(&view, cx), format!("x Café _café{gap}x"));
+  }
+
+  #[gpui_kit::test]
+  fn select_next_occurrence_keeps_touching_matches_separate(cx: &mut TestAppContext) {
+    let (view, cx, _dirs) = open_for_occurrences("aabaaabaab", cx);
+    place_selection(&view, 0..3, cx);
+    cx.simulate_keystrokes("secondary-d secondary-d");
+    cx.simulate_input("x");
+    assert_eq!(buffer(&view, cx), "xaxx");
   }
 
   #[gpui_kit::test]
@@ -4419,7 +4389,10 @@ pub(crate) mod tests {
     let (view, cx) =
       cx.add_window_view(|window, cx| DocumentView::restore(draft, DocumentKind::Text { language: None }, window, cx));
 
-    assert!(view.read_with(cx, |view, _| view.external_change()));
+    assert_eq!(
+      view.read_with(cx, |view, _| view.session.conflict),
+      Some(crate::session::Conflict::ChangedWhileClosed)
+    );
     cx.update(|window, cx| view.update(cx, |view, cx| view.save(&crate::actions::Save, window, cx)));
     cx.run_until_parked();
     assert!(cx.has_pending_prompt());
@@ -4771,7 +4744,7 @@ pub(crate) mod tests {
 
     view.read_with(cx, |view, _| {
       assert!(view.external_change());
-      assert_eq!(view.source_status(), Some("Source file missing"));
+      assert_eq!(view.session.conflict, Some(crate::session::Conflict::Deleted));
     });
   }
   #[gpui_kit::test]
@@ -4878,9 +4851,8 @@ pub(crate) mod tests {
       cx.run_until_parked();
       result = load_image(&view, resource.clone(), cx);
     }
-    // A failed image paints the shared placeholder instead of nothing.
-    assert!(matches!(result, Some(Ok(_))));
-    assert!(has_entry(&view, &resource, cx, |entry| matches!(entry, Entry::Failed)));
+    assert!(matches!(result, Some(Err(_))));
+    assert!(has_entry(&view, &resource, cx, |entry| matches!(entry, Entry::Failed(_))));
     assert!(cache.get(&remote).unwrap().is_none());
     assert_eq!(fetcher.calls().len(), 1);
   }
@@ -5226,23 +5198,25 @@ pub(crate) mod tests {
   }
 
   #[gpui_kit::test]
-  fn denied_schemes_show_a_placeholder_without_fetching(cx: &mut TestAppContext) {
+  fn denied_schemes_show_alt_text_without_fetching(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let (_settings_dir, _store) = install_globals(cx);
     let doc = tempfile::tempdir().unwrap();
     let path = doc.path().join("doc.md");
-    fs::write(&path, "# Images\n").unwrap();
+    fs::write(&path, "![Local](file:///etc/hosts) and ![Inline](data:image/png;base64,AAAA)").unwrap();
     let fetcher = install_fetcher(HashMap::new(), cx);
     let loaded = load_text(&path).unwrap();
     let (view, cx) =
       cx.add_window_view(|window, cx| DocumentView::open(path.clone(), loaded, SessionId::new(), window, cx));
+    super::lifecycle_tests::paint(cx);
+    let details = view.read_with(cx, |view, cx| view.image_cache.read(cx).problem_details());
+    assert!(details.contains("file:"));
+    assert!(details.contains("data:"));
     let file = Resource::Uri("file:///etc/hosts".into());
     let data = Resource::Uri("data:image/png;base64,AAAA".into());
 
-    assert!(matches!(load_image(&view, file.clone(), cx), Some(Ok(_))));
-    assert!(matches!(load_image(&view, data.clone(), cx), Some(Ok(_))));
-    assert!(has_entry(&view, &file, cx, |entry| matches!(entry, Entry::Denied(_))));
-    assert!(has_entry(&view, &data, cx, |entry| matches!(entry, Entry::Denied(_))));
+    assert!(matches!(load_image(&view, file, cx), Some(Err(_))));
+    assert!(matches!(load_image(&view, data, cx), Some(Err(_))));
     assert_eq!(fetcher.calls().len(), 0);
   }
 
@@ -5650,6 +5624,7 @@ pub(crate) mod tests {
   fn a_loaded_schema_offers_properties_and_enum_values(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let (_settings_dir, _store) = install_globals(cx);
+    cx.update(crate::bind_keys);
     let url = "https://raw.githubusercontent.com/schema.json";
     install_fetcher(HashMap::from([(url.to_owned(), Ok(completion_schema_body()))]), cx);
     let doc = tempfile::tempdir().unwrap();
@@ -5676,6 +5651,13 @@ pub(crate) mod tests {
     let enums = schema_completion_labels(&view, value, cx);
     assert!(enums.contains(&"\"draft\"".to_owned()), "{enums:?}");
     assert!(enums.contains(&"\"live\"".to_owned()), "{enums:?}");
+
+    place_selection(&view, value..value, cx);
+    cx.simulate_keystrokes("ctrl-space");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("tab");
+    let completed: serde_json::Value = serde_json::from_str(&buffer(&view, cx)).unwrap();
+    assert!(matches!(completed["status"].as_str(), Some("draft" | "live")));
   }
 
   #[gpui_kit::test]
@@ -5860,11 +5842,9 @@ pub(crate) mod tests {
     let (view, cx) = cx.add_window_view(|window, cx| DocumentView::restore(draft, DocumentKind::Markdown, window, cx));
     let resource = Resource::Uri("img.png".into());
 
-    assert!(matches!(load_image(&view, resource.clone(), cx), Some(Ok(_))));
-    assert!(has_entry(&view, &resource, cx, |entry| matches!(
-      entry,
-      Entry::Denied(DenyReason::NoLocalBase)
-    )));
+    assert!(matches!(load_image(&view, resource, cx), Some(Err(_))));
+    let details = view.read_with(cx, |view, cx| view.image_cache.read(cx).problem_details());
+    assert!(details.contains(&DenyReason::NoLocalBase.to_string()));
   }
 
   #[gpui_kit::test]
@@ -5885,8 +5865,8 @@ pub(crate) mod tests {
     let _ = load_image(&view, resource.clone(), cx);
     cx.run_until_parked();
 
-    assert!(matches!(load_image(&view, resource.clone(), cx), Some(Ok(_))));
-    assert!(has_entry(&view, &resource, cx, |entry| matches!(entry, Entry::Failed)));
+    assert!(matches!(load_image(&view, resource.clone(), cx), Some(Err(_))));
+    assert!(has_entry(&view, &resource, cx, |entry| matches!(entry, Entry::Failed(_))));
   }
   #[cfg(unix)]
   #[gpui_kit::test]
@@ -5925,8 +5905,7 @@ pub(crate) mod tests {
     });
     cx.run_until_parked();
 
-    let status = view.read_with(cx, |_, cx| super::DocumentView::settings_error_message(cx));
-    assert!(status.is_some_and(|message| message.starts_with("Settings could not be saved: ")));
+    assert!(view.read_with(cx, |_, cx| crate::settings::warning(cx).is_some()));
 
     fs::set_permissions(&read_only, fs::Permissions::from_mode(0o755)).unwrap();
     fs::remove_dir(&settings_path).unwrap();
@@ -5941,7 +5920,7 @@ pub(crate) mod tests {
     });
     cx.run_until_parked();
 
-    assert!(view.read_with(cx, |_, cx| super::DocumentView::settings_error_message(cx).is_none()));
+    assert!(view.read_with(cx, |_, cx| crate::settings::warning(cx).is_none()));
     assert!(
       Settings::load(&settings_path)
         .unwrap()
@@ -5974,7 +5953,7 @@ pub(crate) mod tests {
 
   /// Open `name` from a fresh repository whose one commit holds it as `committed`,
   /// with `on_disk` written over it afterwards.
-  fn open_from_repository<'a>(
+  pub(super) fn open_from_repository<'a>(
     cx: &'a mut TestAppContext,
     repo: &std::path::Path,
     name: &str,
@@ -6229,7 +6208,10 @@ pub(crate) mod tests {
           disk: captured_disk,
           observed_disk: captured_observed_disk,
         },
-        Ok(Loaded { kind: self.session.kind, text, disk }),
+        Ok((
+          Loaded { kind: self.session.kind, text, disk },
+          crate::session::SourceEdit::default(),
+        )),
         window,
         cx,
       );
@@ -6276,7 +6258,7 @@ pub(crate) mod tests {
   #[cfg(test)]
   impl DocumentView {
     pub(crate) fn save_then_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-      DocumentSession::save_then_close(self, window, cx);
+      DocumentSession::save_then_close(self, window, cx).detach();
     }
     pub(crate) const fn mode(&self) -> Mode {
       self.mode

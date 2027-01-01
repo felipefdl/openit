@@ -59,6 +59,12 @@ pub struct ImageDraft {
   pub format: ImageFormat,
   /// Rotation and flips the user applied.
   pub transform: Transform,
+  /// Transform already written to disk, relative to the same original bytes.
+  #[serde(default)]
+  pub saved_transform: Transform,
+  /// A clipboard image can use a different encoder on disk than its PNG blob.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub clipboard_output: Option<crate::raster::OutputFormat>,
 }
 
 /// Directory of draft files.
@@ -299,6 +305,8 @@ mod tests {
       image: Some(ImageDraft {
         format: ImageFormat::Png,
         transform: Transform::IDENTITY.rotate_cw(),
+        saved_transform: Transform::IDENTITY.flip_horizontal(),
+        clipboard_output: Some(crate::raster::OutputFormat::WebP),
       }),
       schema: None,
     }

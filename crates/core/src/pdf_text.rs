@@ -59,24 +59,6 @@ pub struct TextLine {
 }
 
 impl TextLine {
-  /// The line's own text, runs joined where the source leaves a gap.
-  fn text(&self) -> String {
-    let mut out = String::new();
-    let mut previous: Option<&TextRun> = None;
-    for run in &self.runs {
-      if let Some(previous) = previous {
-        let gap = run.rect.x - (previous.rect.x + previous.rect.width);
-        let ends_open = previous.text.ends_with(' ') || run.text.starts_with(' ');
-        if !ends_open && gap > 0.15 * previous.rect.height.max(1.0) {
-          out.push(' ');
-        }
-      }
-      out.push_str(&run.text);
-      previous = Some(run);
-    }
-    out
-  }
-
   /// The vertical band the line covers.
   fn band(&self) -> (f32, f32) {
     let bottom = self.runs.iter().map(|run| run.rect.y).fold(f32::MAX, f32::min);
@@ -122,10 +104,6 @@ impl TextLayer {
     self.pages.get(position.page)?.lines.get(position.line)?.runs.get(position.run)
   }
 
-  fn line(&self, page: usize, line: usize) -> Option<&TextLine> {
-    self.pages.get(page)?.lines.get(line)
-  }
-
   fn haystack(&self) -> &[PageHaystack] {
     self.haystack.get_or_init(|| {
       self
@@ -158,8 +136,10 @@ pub struct Match {
   pub start: TextPos,
   /// One past the last character of the hit.
   pub end: TextPos,
-  /// The hit's line (or lines, when it spans a line break), for the results list.
+  /// A short passage around this occurrence, in source case.
   pub context: String,
+  /// Byte range of this occurrence within `context`.
+  pub highlight: std::ops::Range<usize>,
 }
 
 /// Read every text run of the document.
@@ -242,6 +222,8 @@ fn group_lines(mut runs: Vec<TextRun>) -> Vec<TextLine> {
 struct PageHaystack {
   folded: String,
   at: Vec<Option<TextPos>>,
+  /// Original character at each folded position, including expanded ligatures.
+  source: Vec<char>,
 }
 
 /// Build the folded haystack of one page: runs joined by a space, lines joined
@@ -250,6 +232,7 @@ struct PageHaystack {
 fn page_haystack(page_index: usize, page: &PageText) -> PageHaystack {
   let mut folded = String::new();
   let mut at = Vec::new();
+  let mut source = Vec::new();
   for (line_index, line) in page.lines.iter().enumerate() {
     if !folded.is_empty() {
       let hyphenated = folded.ends_with('-')
@@ -261,32 +244,42 @@ fn page_haystack(page_index: usize, page: &PageText) -> PageHaystack {
       if hyphenated {
         folded.pop();
         at.pop();
+        source.pop();
       } else {
-        push_separator(&mut folded, &mut at);
+        push_separator(&mut folded, &mut at, &mut source);
       }
     }
     for (run_index, run) in line.runs.iter().enumerate() {
       if run_index > 0 {
-        push_separator(&mut folded, &mut at);
+        push_separator(&mut folded, &mut at, &mut source);
       }
-      for (ch, source) in fold(&run.text) {
+      let mut originals = run.text.chars().enumerate().peekable();
+      for (ch, index) in fold(&run.text) {
+        while originals.next_if(|(i, _)| *i < index).is_some() {}
+        let original = originals.peek().map_or(ch, |(_, c)| *c);
+        source.push(if original.is_whitespace() {
+          ' '
+        } else {
+          original
+        });
         folded.push(ch);
         at.push(Some(TextPos {
           page: page_index,
           line: line_index,
           run: run_index,
-          ch: source,
+          ch: index,
         }));
       }
     }
   }
-  PageHaystack { folded, at }
+  PageHaystack { folded, at, source }
 }
 
-fn push_separator(folded: &mut String, at: &mut Vec<Option<TextPos>>) {
+fn push_separator(folded: &mut String, at: &mut Vec<Option<TextPos>>, source: &mut Vec<char>) {
   if !folded.ends_with(' ') {
     folded.push(' ');
     at.push(None);
+    source.push(' ');
   }
 }
 
@@ -318,11 +311,7 @@ pub fn search(layer: &TextLayer, query: &str) -> Vec<Match> {
       let start = window.iter().copied().find_map(|entry| entry);
       let last = window.iter().rev().copied().find_map(|entry| entry);
       if let (Some(start), Some(last)) = (start, last) {
-        hits.push(Match {
-          start,
-          end: after(layer, last),
-          context: context_for(layer, start, last),
-        });
+        hits.push(hay.hit(layer, start, last, start_char..end_char));
       }
       byte = byte.saturating_add(found).saturating_add(needle.len());
       char_index = end_char;
@@ -340,22 +329,52 @@ fn after(layer: &TextLayer, position: TextPos) -> TextPos {
   }
 }
 
-/// The line text around a hit, trimmed for the results list.
-fn context_for(layer: &TextLayer, start: TextPos, end: TextPos) -> String {
-  const MAX_CONTEXT: usize = 120;
-  let mut context = layer.line(start.page, start.line).map_or_default(TextLine::text);
-  if end.line != start.line
-    && let Some(next) = layer.line(end.page, end.line)
-  {
-    context.push(' ');
-    context.push_str(&next.text());
+impl PageHaystack {
+  /// Keep the lead-in short enough that the hit stays visible even in narrow windows.
+  fn hit(&self, layer: &TextLayer, start: TextPos, last: TextPos, range: std::ops::Range<usize>) -> Match {
+    let mut left = range.start.saturating_sub(10);
+    while left > 0 && left < range.start && self.source.get(left - 1) != Some(&' ') {
+      left += 1;
+    }
+    // Bound each hit even on a page with no spaces. The results list fits the
+    // passage to the measured row width, including the bold match.
+    let mut right = self.source.len().min(range.end.saturating_add(256));
+    while right > range.end && right < self.source.len() && self.source.get(right) != Some(&' ') {
+      right -= 1;
+    }
+    let mut context = if left == 0 {
+      String::new()
+    } else {
+      "... ".to_owned()
+    };
+    let mut highlight = 0..0;
+    let mut previous = None;
+    for index in left..right {
+      let position = self.at.get(index).copied().flatten();
+      if index == range.start {
+        highlight.start = context.len();
+        previous = None;
+      }
+      if (position.is_none() || position != previous)
+        && let Some(ch) = self.source.get(index)
+      {
+        context.push(*ch);
+      }
+      if range.contains(&index) {
+        highlight.end = context.len();
+      }
+      previous = position;
+    }
+    if right < self.source.len() {
+      context.push_str("...");
+    }
+    Match {
+      start,
+      end: after(layer, last),
+      context,
+      highlight,
+    }
   }
-  let trimmed = context.trim();
-  if trimmed.chars().count() <= MAX_CONTEXT {
-    return trimmed.to_owned();
-  }
-  let kept: String = trimmed.chars().take(MAX_CONTEXT).collect();
-  format!("{kept}…")
 }
 
 /// The box of one character.
@@ -627,8 +646,8 @@ fn round_to_usize(value: f32) -> usize {
 #[cfg(test)]
 mod tests {
   use super::{
-    Match, PageText, TextLayer, TextLine, TextPos, TextRun, after, context_for, document_range, page_haystack,
-    position_at, rects_between, search, text_between, text_layer, word_at,
+    Match, PageText, TextLayer, TextLine, TextPos, TextRun, document_range, page_haystack, position_at, rects_between,
+    search, text_between, text_layer, word_at,
   };
   use crate::pdf::RectPt;
   use crate::pdf::test_support::tiny_pdf_pages;
@@ -677,7 +696,33 @@ mod tests {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].start, TextPos { page: 0, line: 0, run: 0, ch: 0 });
     assert_eq!(hits[0].end, TextPos { page: 0, line: 1, run: 0, ch: 6 });
-    assert!(hits[0].context.contains("configu-"), "{}", hits[0].context);
+    assert_eq!(hits[0].context.get(hits[0].highlight.clone()), Some("configuration"));
+  }
+
+  #[test]
+  fn long_lines_show_the_right_occurrence_in_original_case() {
+    let line = format!("{}Café and CAFÉ nearby", "prefix ".repeat(60));
+    let layer = layer(&[&[(&line, 72., 700.)]]);
+    let hits = search(&layer, "cafe");
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].context.get(hits[0].highlight.clone()), Some("Café"));
+    assert_eq!(hits[1].context.get(hits[1].highlight.clone()), Some("CAFÉ"));
+    assert!(hits[1].context.ends_with("nearby"));
+    assert!(hits[1].context.chars().count() < 30);
+  }
+
+  #[test]
+  fn search_context_keeps_whole_words_and_marks_omitted_text() {
+    let line = format!(
+      "Unusuallylongprefix before Café answers the page question {}",
+      "inside ".repeat(80)
+    );
+    let layer = layer(&[&[(&line, 72., 700.)]]);
+    let hits = search(&layer, "cafe");
+    let hit = &hits[0];
+    assert!(hit.context.starts_with("... before Café answers the page question inside"));
+    assert!(hit.context.ends_with("inside..."));
+    assert_eq!(hit.context.get(hit.highlight.clone()), Some("Café"));
   }
 
   #[test]
@@ -838,11 +883,7 @@ mod tests {
         let start = window.iter().copied().find_map(|entry| entry);
         let last = window.iter().rev().copied().find_map(|entry| entry);
         if let (Some(start), Some(last)) = (start, last) {
-          hits.push(Match {
-            start,
-            end: after(layer, last),
-            context: context_for(layer, start, last),
-          });
+          hits.push(hay.hit(layer, start, last, index..index.saturating_add(needle.len())));
         }
         index = index.saturating_add(needle.len());
       }

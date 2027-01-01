@@ -50,7 +50,8 @@ enum UpdateStatus {
 /// Check and install operations. Tests replace this with a fake.
 pub(crate) trait UpdaterOps: Send + Sync {
   fn check(&self, current: &str) -> UpdateCheck;
-  fn install(&self, update: Box<Update>, on_progress: &(dyn Fn(u8) + Send + Sync)) -> Result<(), String>;
+  fn download(&self, update: &mut Update, on_progress: &(dyn Fn(u8) + Send + Sync)) -> Result<Vec<u8>, String>;
+  fn install(&self, update: &Update, bytes: Vec<u8>) -> Result<(), String>;
 }
 
 struct LiveOps;
@@ -60,8 +61,13 @@ impl UpdaterOps for LiveOps {
     check_sync(current)
   }
 
-  fn install(&self, update: Box<Update>, on_progress: &(dyn Fn(u8) + Send + Sync)) -> Result<(), String> {
-    install_sync(*update, on_progress)
+  fn download(&self, update: &mut Update, on_progress: &(dyn Fn(u8) + Send + Sync)) -> Result<Vec<u8>, String> {
+    download_package(update, on_progress)
+  }
+
+  fn install(&self, update: &Update, bytes: Vec<u8>) -> Result<(), String> {
+    update.install(bytes).map_err(|error| error.to_string())?;
+    Ok(())
   }
 }
 
@@ -120,19 +126,17 @@ impl UpdaterState {
   }
 
   fn begin_install(&mut self) -> Option<Box<Update>> {
-    match &self.status {
+    match std::mem::replace(&mut self.status, UpdateStatus::Idle) {
       UpdateStatus::Available { version, update } => {
-        let version = version.clone();
-        let update = update.clone();
         self.install_error = None;
-        self.status = UpdateStatus::Downloading {
-          version,
-          percent: 0,
-          update: update.clone(),
-        };
-        Some(update)
+        let package = update.clone();
+        self.status = UpdateStatus::Downloading { version, percent: 0, update };
+        Some(package)
       },
-      _ => None,
+      status => {
+        self.status = status;
+        None
+      },
     }
   }
 
@@ -142,18 +146,11 @@ impl UpdaterState {
     }
   }
 
-  fn finish_install(&mut self, result: Result<(), String>) {
-    match result {
-      Ok(()) => {},
-      Err(err) => {
-        if let UpdateStatus::Downloading { version, update, .. } =
-          std::mem::replace(&mut self.status, UpdateStatus::Idle)
-        {
-          self.status = UpdateStatus::Available { version, update };
-        }
-        self.install_error = Some(err);
-      },
+  fn restore_after_failure(&mut self, error: String) {
+    if let UpdateStatus::Downloading { version, update, .. } = std::mem::replace(&mut self.status, UpdateStatus::Idle) {
+      self.status = UpdateStatus::Available { version, update };
     }
+    self.install_error = Some(error);
   }
 
   const fn can_install(&self) -> bool {
@@ -260,10 +257,36 @@ fn start_check(cx: &mut App, automatic: bool) {
   .detach();
 }
 
+pub(crate) fn downloading(cx: &App) -> bool {
+  cx.try_global::<UpdaterState>()
+    .is_some_and(|state| matches!(state.status, UpdateStatus::Downloading { .. }))
+}
+
 fn start_install(cx: &mut App) {
-  let Some(update) = cx.update_global::<UpdaterState, _>(|state, _| state.begin_install()) else {
+  if !cx.global::<UpdaterState>().can_install() {
     return;
-  };
+  }
+  let confirmed = crate::confirm_quit(cx);
+  cx.spawn(async move |cx| {
+    if !confirmed.await {
+      return;
+    }
+    // Save and Discard can close the last window asynchronously. Keep the
+    // quit gate held until the old dialog host is actually gone.
+    cx.update(|cx| crate::drain_cleanups(cx)).await;
+    cx.update(|cx| {
+      cx.global_mut::<crate::QuitInProgress>().0 = false;
+      if let Some(update) = cx.update_global::<UpdaterState, _>(|state, _| state.begin_install()) {
+        // Saving or discarding can close the document that hosted the dialog.
+        open_dialog(cx);
+        download_update(update, cx);
+      }
+    });
+  })
+  .detach();
+}
+
+fn download_update(mut update: Box<Update>, cx: &mut App) {
   let ops = take_ops(cx);
   let (progress_tx, progress_rx) = mpsc::unbounded();
   cx.spawn(async move |cx| {
@@ -271,7 +294,8 @@ fn start_install(cx: &mut App) {
       let on_progress = move |percent: u8| {
         let _ = progress_tx.unbounded_send(percent);
       };
-      ops.install(update, &on_progress)
+      let bytes = ops.download(&mut update, &on_progress)?;
+      Ok((update, bytes, ops))
     });
     let result = watch_install(task, progress_rx, |percent| {
       cx.update(|cx| {
@@ -279,11 +303,48 @@ fn start_install(cx: &mut App) {
       });
     })
     .await;
-    cx.update(|cx| {
-      cx.update_global::<UpdaterState, _>(|state, _| state.finish_install(result));
-    });
+    match result {
+      Err(error) => cx.update(|cx| install_failed(error, cx)),
+      Ok((update, bytes, ops)) => {
+        // The user can keep working during a download. Recheck for new
+        // edits immediately before the installer can replace or restart us.
+        let install: crate::QuitOperation = Box::new(move |cx| {
+          crate::app_state::flush(cx);
+          cx.spawn(async move |cx| {
+            let installed = cx
+              .background_spawn(async move {
+                ops.install(&update, bytes)?;
+                Ok::<_, String>(update.extract_path)
+              })
+              .await;
+            match installed {
+              Ok(path) => {
+                cx.update(|cx| cx.set_restart_path(path));
+                true
+              },
+              Err(error) => {
+                cx.update(|cx| install_failed(error, cx));
+                false
+              },
+            }
+          })
+        });
+        if !cx.update(|cx| crate::finish_quit(Some(install), cx)).await {
+          cx.update(|cx| {
+            if !cx.global::<UpdaterState>().can_install() {
+              install_failed("The update was not installed.".to_owned(), cx);
+            }
+          });
+        }
+      },
+    }
   })
   .detach();
+}
+
+fn install_failed(error: String, cx: &mut App) {
+  cx.update_global::<UpdaterState, _>(|state, _| state.restore_after_failure(error));
+  open_dialog(cx);
 }
 
 async fn watch_install<T>(
@@ -414,40 +475,11 @@ fn check_sync(current: &str) -> UpdateCheck {
   }
 }
 
-/// Start the installed version and exit. The Windows installer restarts the
-/// app itself, so Windows never calls this.
-#[cfg(not(windows))]
-fn relaunch(update: &Update) -> Result<(), String> {
-  #[cfg(target_os = "macos")]
-  {
-    std::process::Command::new("open")
-      .arg("-n")
-      .arg(&update.extract_path)
-      .spawn()
-      .map_err(|err| err.to_string())?;
-    std::process::exit(0);
-  }
-  #[cfg(not(target_os = "macos"))]
-  {
-    std::process::Command::new(&update.extract_path)
-      .spawn()
-      .map_err(|err| err.to_string())?;
-    std::process::exit(0);
-  }
-}
-
-fn install_sync(mut update: Update, on_progress: &(dyn Fn(u8) + Send + Sync)) -> Result<(), String> {
-  install_package(&mut update, on_progress)?;
-  #[cfg(not(windows))]
-  relaunch(&update)?;
-  Ok(())
-}
-
-fn install_package(update: &mut Update, on_progress: &(dyn Fn(u8) + Send + Sync)) -> Result<(), String> {
+fn download_package(update: &mut Update, on_progress: &(dyn Fn(u8) + Send + Sync)) -> Result<Vec<u8>, String> {
   update.timeout = Some(DOWNLOAD_TIMEOUT);
   let received = AtomicU64::new(0);
   update
-    .download_and_install_extended(
+    .download_extended(
       |chunk, total| {
         let added = u64::try_from(chunk).unwrap_or(u64::MAX);
         let previous = received.fetch_add(added, Ordering::Relaxed);
@@ -462,7 +494,7 @@ pub(crate) mod dialog {
   use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
   use gpui_kit::component::checkbox::Checkbox;
   use gpui_kit::component::input::Escape;
-  use gpui_kit::component::{ActiveTheme, Disableable, Sizable};
+  use gpui_kit::component::{ActiveTheme, Sizable};
   use gpui_kit::prelude::*;
   use gpui_kit::{
     App, Context, EventEmitter, FocusHandle, FontWeight, IntoElement, Render, Subscription, Window, div, px, svg,
@@ -492,6 +524,16 @@ pub(crate) mod dialog {
       window.focus(&focus, cx);
       let view = cx.entity().downgrade();
       cx.default_global::<UpdateDialog>().active = Some((window.window_handle(), view));
+      cx.on_release(|_, cx| {
+        if super::downloading(cx) && !cx.global::<crate::QuitInProgress>().0 {
+          cx.defer(|cx| {
+            if super::downloading(cx) && !cx.global::<crate::QuitInProgress>().0 {
+              super::open_dialog(cx);
+            }
+          });
+        }
+      })
+      .detach();
       Self {
         focus,
         _state: cx.observe_global::<UpdaterState>(|_, cx| cx.notify()),
@@ -505,12 +547,16 @@ pub(crate) mod dialog {
 
     #[expect(clippy::unused_self, reason = "CloseWindow listener signature")]
     fn close(&mut self, _: &CloseWindow, _: &mut Window, cx: &mut Context<Self>) {
-      cx.emit(UpdateEvent::Close);
+      if !super::downloading(cx) {
+        cx.emit(UpdateEvent::Close);
+      }
     }
 
     #[expect(clippy::unused_self, reason = "Escape listener signature")]
     fn escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
-      cx.emit(UpdateEvent::Close);
+      if !super::downloading(cx) {
+        cx.emit(UpdateEvent::Close);
+      }
     }
 
     #[expect(clippy::unused_self, reason = "Cancel button listener signature")]
@@ -547,14 +593,13 @@ pub(crate) mod dialog {
             .small()
             .on_click(cx.listener(Self::cancel)),
         )
-        .child(
+        .children(can_install.then(|| {
           Button::new("updates-install")
             .label("Install Update")
             .with_variant(ButtonVariant::Primary)
             .small()
-            .disabled(!can_install)
-            .on_click(cx.listener(Self::install)),
-        )
+            .on_click(cx.listener(Self::install))
+        }))
         .into_any_element()
     }
   }
@@ -637,18 +682,20 @@ pub(crate) mod dialog {
               ),
             ),
         )
-        .child(self.footer(can_install, cx));
+        .children((!super::downloading(cx)).then(|| self.footer(can_install, cx)));
       let view = cx.entity().downgrade();
       overlay_frame(
         "updates",
         &palette,
         move |_, _, cx| {
-          let _ = view.update(cx, |_, cx| cx.emit(UpdateEvent::Close));
+          if !super::downloading(cx) {
+            let _ = view.update(cx, |_, cx| cx.emit(UpdateEvent::Close));
+          }
         },
         |panel| panel.mt_0().w(px(460.)).h(px(300.)).max_w_full().max_h_full().child(content),
       )
       .items_center()
-      .key_context("Updates")
+      .key_context("Dialog Updates")
       .bg(background.opacity(0.65))
       .p_4()
       .track_focus(&self.focus)
@@ -714,10 +761,14 @@ impl UpdaterOps for FakeOps {
     self.check.clone()
   }
 
-  fn install(&self, _update: Box<Update>, on_progress: &(dyn Fn(u8) + Send + Sync)) -> Result<(), String> {
+  fn download(&self, _update: &mut Update, on_progress: &(dyn Fn(u8) + Send + Sync)) -> Result<Vec<u8>, String> {
     for percent in &self.percents {
       on_progress(*percent);
     }
+    Ok(Vec::new())
+  }
+
+  fn install(&self, _update: &Update, _bytes: Vec<u8>) -> Result<(), String> {
     self.install.clone()
   }
 }
@@ -790,7 +841,7 @@ mod tests {
     });
     assert!(state.begin_install().is_some());
     state.set_percent(40);
-    state.finish_install(Err("operation timed out".into()));
+    state.restore_after_failure("operation timed out".into());
     assert!(state.can_install());
     assert_eq!(state.detail(), "operation timed out");
   }
@@ -843,6 +894,160 @@ mod tests {
   }
 
   #[gpui_kit::test]
+  fn install_waits_for_a_dirty_document_and_cancel_keeps_it_open(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestWindowExt as _;
+
+    let mut ops = FakeOps::available();
+    ops.install = Err("installer failed".to_owned());
+    init_updater(cx, ops);
+    let (_dir, _store) = crate::document_view::tests::install_globals(cx);
+    cx.update(|cx| crate::window::open_untitled_text("my edits".to_owned(), cx));
+    cx.run_until_parked();
+    let host = cx.windows()[0];
+    cx.update(check_from_menu);
+    cx.run_until_parked();
+    let install = |cx: &mut TestAppContext| {
+      host
+        .update(cx, |_, window, cx| {
+          window.render_frame(cx);
+          window.click("updates-install", cx);
+        })
+        .unwrap();
+      cx.run_until_parked();
+      assert!(cx.pending_prompt().unwrap().0.contains("Untitled"));
+      assert!(cx.read_global::<UpdaterState, _>(|state, _| state.can_install()));
+    };
+    install(cx);
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    assert!(
+      host
+        .update(cx, |_, window, cx| window
+          .root::<crate::document_view::DocumentView>()
+          .flatten()
+          .unwrap()
+          .read(cx)
+          .is_dirty())
+        .unwrap()
+    );
+    install(cx);
+    cx.simulate_prompt_answer("Discard");
+    cx.run_until_parked();
+    assert_eq!(cx.read_global::<UpdaterState, _>(|state, _| state.detail()), "installer failed");
+    assert!(cx.update(|cx| active_dialog(cx).is_some()));
+    assert!(!cx.read_global::<crate::QuitInProgress, _>(|quit, _| quit.0));
+  }
+
+  #[cfg(not(windows))]
+  #[gpui_kit::test]
+  fn restart_refuses_ipc_before_launching_the_installed_app(cx: &TestAppContext) {
+    use openit_core::ipc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = ipc::SocketName::from_path(dir.path().join("restart.sock"));
+    let listener = ipc::listen_at(&socket).unwrap();
+    let mut ops = FakeOps::available();
+    let installed = dir.path().join("OpenIt.app");
+    let UpdateCheck::Available { update, .. } = &mut ops.check else {
+      panic!("missing test package")
+    };
+    update.extract_path = installed.clone();
+    init_updater(cx, ops);
+    let mut restart = cx.expect_restart();
+    let _observer = cx.update(|cx| {
+      crate::install_last_window_quit(cx);
+      cx.on_app_restart(move |cx| {
+        std::thread::scope(|scope| {
+          let sender = scope.spawn(|| ipc::send_to(&socket, [std::path::Path::new("new.txt")]));
+          crate::receive_open_request(listener.accept().unwrap(), cx);
+          assert!(sender.join().unwrap().is_err(), "the old process swallowed the launch request");
+        });
+      })
+    });
+    cx.update(check_from_menu);
+    cx.run_until_parked();
+    cx.update(start_install);
+    cx.run_until_parked();
+    assert_eq!(restart.try_recv().unwrap(), Some((Some(installed), Vec::new())));
+  }
+
+  #[gpui_kit::test]
+  fn closing_the_last_host_during_download_keeps_the_update_visible(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestWindowExt as _;
+    init_updater(cx, FakeOps::available());
+    cx.update(|cx| {
+      crate::install_last_window_quit(cx);
+      crate::bind_keys(cx);
+      check_from_menu(cx);
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+      cx.update_global::<UpdaterState, _>(|state, _| {
+        state.begin_install().unwrap();
+        state.set_percent(47);
+      });
+    });
+    let first = cx.windows()[0];
+    cx.dispatch_action(first, crate::actions::CloseWindow);
+    cx.run_until_parked();
+    assert!(cx.update(|cx| active_dialog(cx).is_some()));
+    first.update(cx, |_, window, _| window.remove_window()).unwrap();
+    cx.run_until_parked();
+    let replacement = cx.windows()[0];
+    assert_ne!(replacement, first);
+    replacement
+      .update(cx, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(active_dialog(cx).is_some());
+        assert!(cx.global::<UpdaterState>().headline().contains("47%"));
+        assert!(!cx.global::<crate::QuitInProgress>().0);
+        assert!(!cx.global::<crate::QuitCommitted>().0);
+      })
+      .unwrap();
+    cx.update(|cx| install_failed("connection lost".into(), cx));
+    cx.run_until_parked();
+    replacement
+      .update(cx, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("updates-install").visible());
+      })
+      .unwrap();
+  }
+
+  #[gpui_kit::test]
+  fn tab_wraps_in_both_directions_without_reaching_the_host(cx: &TestAppContext) {
+    init_updater(cx, FakeOps::available());
+    cx.update(|cx| {
+      crate::bind_keys(cx);
+      check_from_menu(cx);
+    });
+    cx.run_until_parked();
+    let mut visual = gpui_kit::VisualTestContext::from_window(cx.windows()[0], cx);
+    let mut seen = Vec::new();
+    for key in [
+      "tab",
+      "shift-tab",
+      "shift-tab",
+      "shift-tab",
+      "shift-tab",
+      "tab",
+      "tab",
+      "tab",
+      "tab",
+    ] {
+      visual.simulate_keystrokes(key);
+      visual.update(|window, cx| {
+        let focus = window.focused(cx).unwrap();
+        assert!(window.context_stack().iter().any(|context| context.contains("Updates")));
+        if !seen.contains(&focus) {
+          seen.push(focus);
+        }
+      });
+    }
+    assert!(seen.len() >= 2, "Tab must still reach another dialog control");
+  }
+
+  #[gpui_kit::test]
   fn menu_check_reuses_the_host_and_dismissal_restores_focus(cx: &mut TestAppContext) {
     init_updater(cx, FakeOps::available());
     cx.update(|cx| {
@@ -870,6 +1075,26 @@ mod tests {
     assert!(cx.update(|cx| active_dialog(cx).is_none()));
     assert_eq!(cx.windows(), vec![host], "closing the modal preserves its host");
     assert_eq!(host.update(cx, |_, window, cx| window.focused(cx)).unwrap(), original_focus);
+  }
+
+  #[gpui_kit::test]
+  fn an_up_to_date_check_only_offers_to_close_the_panel(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestWindowExt as _;
+
+    let mut ops = FakeOps::available();
+    ops.check = UpdateCheck::UpToDate;
+    init_updater(cx, ops);
+    cx.update(check_from_menu);
+    cx.run_until_parked();
+    cx.windows()[0]
+      .update(cx, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find_all("updates-install").len(), 0);
+        window.click("updates-close", cx);
+      })
+      .unwrap();
+    cx.run_until_parked();
+    assert!(cx.update(|cx| active_dialog(cx).is_none()));
   }
 
   #[gpui_kit::test]

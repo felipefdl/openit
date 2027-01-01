@@ -13,7 +13,7 @@ Out of scope: exact UI styling, benchmark thresholds (measured, not invented; se
 
 ## Approach
 
-OpenIt is a fresh application organized around documents. It uses gpui-kit 0.13.0 presentation primitives (`EditorState`/`Editor` for text, `TextViewState`/`TextView` for Markdown) and focused helpers where they fit (bounded image decoding, local-asset grant logic). It does not import a repository model, mandatory autosave, another application's window shell, or another product's branding, and it does not introduce a library shared with another application.
+OpenIt organizes the application around documents. It uses GPUI Kit 1.2.0 on official GPUI 0.3.0 (`EditorState`/`Editor` for text, `TextViewState`/`TextView` for Markdown) and focused helpers for bounded image decoding and local asset permissions. It does not import a repository model, mandatory autosave, another application's window shell, or another product's branding, and it does not introduce a library shared with another application.
 
 Alternatives considered and rejected:
 
@@ -40,11 +40,11 @@ The document library has no GPUI dependency and no window state. It is the test 
 
 ## Toolchain and quality bar
 
-OpenIt adopts the Rust quality bar from the That's Home project unchanged, with the MSRV raised to 1.100:
+OpenIt adopts the Rust quality bar from the That's Home project unchanged, with the MSRV raised to 1.101:
 
-- Edition 2024, `rust-version = "1.100"`, virtual workspace root with resolver `"3"`, crates under `crates/`.
+- Edition 2024, `rust-version = "1.101"`, virtual workspace root with resolver `"3"`, crates under `crates/`.
 - Root `Cargo.toml` `[workspace.lints]`: `unsafe_code = "forbid"`, `missing_docs = "deny"`, clippy `all`, `pedantic`, `nursery`, and `cargo` at deny, the documented allow-list for known noise, and individually denied panic and silent-fail lints (`unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `unreachable`, `indexing_slicing`, `string_slice`, `as_conversions`, `print_stdout`, `print_stderr`, `dbg_macro`, `await_holding_lock`, `await_holding_refcell_ref`, `allow_attributes_without_reason`). Every member crate sets `[lints] workspace = true`.
-- `rustfmt.toml` (120 columns, 2 spaces), `clippy.toml` (thresholds, test allows, `msrv = "1.100"`), `deny.toml` (advisories, license allow-list, bans, crates.io only), `audit.toml`, `.cargo/config.toml` aliases, `.config/nextest.toml`.
+- `rustfmt.toml` (120 columns, 2 spaces), `clippy.toml` (thresholds, test allows, `msrv = "1.101"`), `deny.toml` (advisories, license allow-list, bans, crates.io only), `audit.toml`, `.cargo/config.toml` aliases, `.config/nextest.toml`.
 - Dev profile with `line-tables-only` debug info and optimized dependencies; release profile with LTO, one codegen unit, strip, and overflow checks; `build-override` keeps build scripts unstripped.
 - One gate, `just check`: format check, lint inheritance check, `cargo deny check`, `cargo audit`, `cargo machete`, clippy with `-D warnings` on all targets and features, and `cargo nextest run --workspace`. There is no `cargo test` fallback.
 - `tracing` only for logging; typed errors with `?`; no `unwrap`, `expect`, or `panic!` outside tests; `#[expect(..., reason = "...")]` over bare `allow`.
@@ -65,11 +65,12 @@ The session increments a revision on every `InputEvent::Change`. A snapshot is t
 
 ### Saving
 
-- Cmd/Ctrl+S saves to the current path or opens Save As for an untitled document.
+- `File > Save` (Cmd/Ctrl+S) writes to the current path. For untitled text it opens the native save panel with `Untitled.md`, `Untitled.json`, or `Untitled.txt`, according to the selected language. `File > Save As...` (Cmd/Ctrl+Shift+S in a text document) also works on an existing file, starting with its name and folder.
+- Only a successful write changes the document's path. The window title, file watcher, recent files, language, schema, base for relative images, and recovery data follow the saved file. Canceling the panel or failing to write leaves the original document and edits in place and stops a pending close, replacement, or quit.
 - A save captures one revision. Edits made during the write stay unsaved and mark the document dirty again. Returning the text buffer to its loaded or last-saved text, including through undo, clears the dirty marker and removes its stale draft; a recovered draft has no such baseline until saved or reloaded.
 - Writes go to a temporary file in the target directory followed by an atomic rename. The original file is never truncated in place. On Unix, new documents and exports use `0666` minus the umask; existing files keep their permissions, and drafts, cache, and settings stay private.
 - Writes to the same path are serialized across windows.
-- Autosave is an opt-in setting using the same save path, only for documents with an established path. It never picks a destination for untitled content.
+- `File > Autosave` is opt-in. It uses the same save path after a pause of 1 s for text or 5 s for images that can be saved in place. It never picks a destination for untitled content or resolves a conflict.
 - Schema errors never block saving.
 
 ### Recovery
@@ -81,14 +82,15 @@ The session increments a revision on every `InputEvent::Change`. A snapshot is t
 
 ### Close and quit
 
-- Quit asks each dirty document in turn: Save, Discard, or Cancel. Cancel stops the quit and keeps every window. Discard deletes that document's recovery data, so nothing returns on relaunch. A pending save-then-close whose save fails keeps its window and stops the quit.
+- Quit asks each dirty document in turn: Save, Discard, or Cancel. Cancel stops the quit. Discard deletes that document's recovery data, so nothing returns on relaunch. A failed save keeps its window open and stops the quit. A PDF window checks its Markdown document even when the pages are in front.
 - Explicitly closing a dirty document offers the same Save, Discard, and Cancel. Text and image prompts say "Discard removes the recovered draft as well." only for a recovered draft; other unsaved documents, including fresh clipboard content, say "Your changes will be lost if you don't save them."
 - Closing the last window quits on Linux and Windows through the same quit path as Cmd/Ctrl+Q, unless an open is still in flight. On macOS the app stays resident with no windows so Dock reopen can show an empty one.
 
 ### External changes
 
-- A clean document reloads when its file changes on disk.
-- A dirty document keeps its buffer and shows a conflict notice. Saving over a detected external change requires explicit confirmation.
+- A clean text document reloads when its file changes on disk. The editor and preview keep the passage in view, including after an insertion above it. The editor keeps the caret and selection. A successful reload clears the previous read error and retries failed Markdown images.
+- A dirty text document keeps its edits. The status bar distinguishes `File changed on disk`, `File changed while closed` (recovery), and `File was deleted` with a warning icon and text.
+- Save offers Overwrite, Reload from Disk, Save As..., or Cancel. Overwrite replaces the observed version or recreates a deleted file. Reload from Disk discards local edits on a successful read. Save As... can keep both versions. A further change on disk requires another decision. Images have their own [save restrictions](#editing).
 
 ### Failures
 
@@ -102,27 +104,42 @@ A failed save or checkpoint keeps the buffer and shows an actionable error in th
 - Other supported text formats open directly in the editor.
 - A title bar button and Cmd/Ctrl+Shift+E toggle modes and save the choice for subsequent Markdown windows and launches. Existing windows retain their own mode. The button shows the mode a click moves to: a pencil while previewing, an eye while editing.
 - Preview refreshes only when the revision changes, not on hidden-preview keystrokes.
-- Preview layout: `View > Markdown Preview Width` offers Readable (700 px, default), Wide (960 px), and Full Width. Fixed-width columns are centered and shrink to fit smaller windows; all presets retain at least 24 px side padding. Width changes apply to open previews and persist app-wide without changing editor wrapping. Body text is 16 px with 1.6 line height. Links, inline code, code blocks, and tables take their colors from the active theme palette. Tables use gpui-base's measured layout (word wrapping; a table wider than the column scrolls sideways). The `TextView` owns the scroll so it stays virtualized (a 24,000-line file opens in about 0.6 s and scrolls smoothly; the non-virtualized layout could not open it at all). Scrollbar placement limitations are tracked in [Blocked features](../blocked-features.md).
-- Text selection in the preview comes from gpui-base's window-level `TextSelectionLayer`, which the document view mounts itself (OpenIt windows do not use gpui-component's `Root`).
-- Find: `Edit > Find…` (Cmd/Ctrl+F) opens one find bar for the preview, the editor, and PDFs. It is a card with rounded corners, a border, and a shadow, holding the query field, previous/next chevron buttons, `X of N`, and Done in a fixed 48 px row. Over the preview and the editor it sits in the top-right corner, 440 px wide, inset 8 px from the edges plus a 12 px scrollbar gutter, where it covers the least text; over PDFs it is centered and up to 640 px wide for its results list. It floats over the document: opening, resizing, or closing it moves no text. In the editor it sets a reveal margin (gpui-kit's `cursor_surrounding_lines`, as many lines as the bar covers plus one) while open, so a match it scrolls to lands below the bar. gpui-base reveals preview matches without a margin, so after a reveal that scrolled the preview up, the view scrolls back by the bar's height to bring the match out from under it. Extra space above the first line (as editors offer while their find widget is open) is not available: gpui-kit exposes no padding inside the editor's scroll area. Enter, Down, and Cmd/Ctrl+G step forward, Shift+Enter, Up, and Cmd/Ctrl+Shift+G step back, wrapping at both ends; Escape or Done closes it and clears the highlights. Switching modes closes it.
-- Find in the preview matches the rendered text, not the Markdown source, and folds case, ligatures, diacritics, and whitespace runs the way PDF search does (`openit_core::text_find`). Every match is highlighted through gpui-base's `TextViewState` range highlights, the current one stronger, and the current one is revealed. A reparse searches again.
-- Find in the editor drives gpui-kit's editor search through its public custom-search API (`searchable(false)`, `set_search_query`, `next_search_match`, `replace_current_search_match`, `replace_all_search_matches`); gpui-kit's own panel stays hidden, and the editor's Find and Replace shortcuts reach this bar. Matching is literal and ignores case unless the `Aa` toggle is on. A single-line selection seeds the query. A new query reveals its current match. The replace toggle, or Cmd+Shift+F on macOS and Ctrl+H elsewhere, opens a replace row under the query: Enter or Replace replaces the current match and moves to the next, Cmd/Ctrl+Enter or Replace All replaces every match. Replacements are ordinary edits.
+- Preview layout: `View > Markdown Preview Width` offers Readable (700 px, default), Wide (960 px), and Full Width. Fixed-width columns are centered and shrink to fit smaller windows; all presets retain at least 24 px side padding. Width changes apply to open previews and persist app-wide without changing editor wrapping. At 100%, body text is 16 px with 1.6 line height. Links, inline code, code blocks, and tables take their colors from the active theme. Tables wrap words and scroll sideways when wider than the column. `TextView` owns the scroll so it can lay out just the visible blocks.
+- Front matter renders as metadata. GitHub Note, Tip, Important, Warning, and Caution alerts use themed blocks. Code blocks offer Copy Code. Toggling a task checkbox edits just its source marker, with the same undo and save behavior as an editor change.
+- Hovering over a link shows its destination. Tab reaches text links and linked badges in centered image rows. Enter follows the focused link. HTTP, HTTPS, and `mailto:` links open through the system. Relative paths and `file:` links use normal file opening, including reuse of an open window. A `#fragment` jumps to a heading in this document or the linked Markdown file. Matching handles percent escapes, Unicode, and numbered duplicates. Missing files and headings produce a notice.
+- The document view mounts gpui-base's window-level `TextSelectionLayer` without gpui-component's `Root`. Select All and Copy work on first opening the preview. A full-document copy excludes the layout-only spacer.
+- `Edit > Find...` (Cmd/Ctrl+F) opens one floating find bar for preview, editor, and PDF pages. The 48 px row holds the query, previous and next buttons, count, and Done. It sits in the top-right corner over text (440 px wide, inset 8 px plus a 12 px scrollbar gutter) or centered over PDFs (up to 640 px wide). Opening and closing it does not reflow the document. The editor reserves a reveal margin while Find is open, and the preview adjusts its scroll after a reveal to keep matches clear of the bar.
+- Enter, Down, and Cmd/Ctrl+G step forward; Shift+Enter, Up, and Cmd/Ctrl+Shift+G step back, wrapping at both ends. Escape from the field or document closes the bar and clears highlights, as does Done. Switching modes closes Find. In text and Markdown, a selection seeds the query; otherwise Find recalls the last query, even if closed before the search ran.
+- Preview Find starts near the reading position. It matches rendered text, not Markdown source, folding case, ligatures, diacritics, and whitespace runs like PDF search (`openit_core::text_find`). All matches are highlighted, the current one more strongly. A reparse searches again.
+- Editor Find uses gpui-kit's custom search API with its own panel hidden. Matching is literal and ignores case unless `Aa` is on. A new query reveals its current match. The replace toggle or `Edit > Find and Replace...` (Cmd+Shift+F on macOS, Ctrl+H elsewhere) opens the replacement row. Enter in that row or Replace changes the current match and advances. Cmd/Ctrl+Enter or Replace All changes every match, reports the count, and preserves the scroll position. Replacements are ordinary edits.
 
 ### Reading position
 
-Switching modes keeps the retained editor state (buffer, undo history, caret, selection) and the preview's own scroll position. Following the same passage across modes by source location is not supported; a mode switch lands at the top of the target surface. The upstream requirements and prototype findings are tracked in [Blocked features](../blocked-features.md).
+Switching modes follows the passage at the top of the viewport. Preview hit testing maps the visible text to a Markdown source offset; the editor maps source lines to wrapped display rows. After layout, the destination scrolls to the corresponding passage without moving the editor's caret or changing the selection or undo history.
 
-With the preview focused, Up/Down scroll by a line step; Page Up/Page Down and Shift+Space/Space scroll by a screen; Home/End, Cmd+Up/Down, and Ctrl+Home/End reach the start or end. These bindings do not apply while an input, find bar, or dialog has focus.
+`Edit > Go to Heading...` (Cmd/Ctrl+Shift+O) opens a transient picker with the prompt `Go to a heading...`. The list excludes front matter and fenced code. It starts at the section under the reading position in Preview or the caret in Edit. A pick reveals the heading and, in Edit, moves the caret there.
+
+With the preview focused, Up/Down scroll 48 px; Page Up/Page Down and Shift+Space/Space scroll by a screen with 48 px overlap. Home/End, Ctrl+Home/End, and Cmd+Up/Down on macOS reach the start or end. These bindings do not apply while an input, find bar, or dialog has focus.
 
 ### Editing tools
 
-gpui-kit supplies syntax highlighting, undo/redo, multicursor editing, automatic bracket and quote closing, smart indentation, and the search and replace operations behind OpenIt's find bar. OpenIt uses these built-in editing capabilities and adds a small go-to-line prompt and next-occurrence selection: `Edit > Select Next Occurrence` (Cmd/Ctrl+D) adds the next exact, case-sensitive match of the selection as another cursor through gpui-kit's `add_selection`, wrapping at the end and stopping once every occurrence is selected. From a bare caret it first selects the word under it, and that run matches whole words only. Pressed in the find bar, it first selects the current search match and returns focus to the text, so further presses and typing continue from there. Language changes update the retained editor's highlighter and wrapping without replacing its buffer, selection, or undo history. No second editing engine, no language server, no formatter. JSON-family schema completions are a `CompletionProvider` on `EditorState`; they open while typing and on demand with Ctrl+Space. Details in [Schema validation](schema-validation.md).
+GPUI Kit supplies syntax highlighting, undo/redo, multicursor editing, automatic bracket and quote closing, smart indentation, and the search and replace operations behind OpenIt's find bar. OpenIt adds a go-to-line prompt.
 
-Go to line rejects invalid input and lines past the end instead of clamping, keeping the prompt open. Its existing hint row explains the valid range or says "Line X is past the end of the document (N lines)"; after a rejected Return the hint uses the foreground color until the next edit, without moving the layout.
+`Edit > Select Next Occurrence` (Cmd/Ctrl+D) uses the editor's `SelectNextOccurrence` action. It adds the next exact, case-sensitive match of the selection as another cursor, wraps at the end and stops once every occurrence is selected. From a bare caret it first selects the word under it, and that run matches whole words only. Pressed in the find bar, it first selects the current search match and returns focus to the text, so further presses and typing continue from there.
+
+Language changes update the retained editor's highlighter and wrapping without replacing its buffer, selection, or undo history. No second editing engine, language server, or formatter. JSON-family schema completions are a `CompletionProvider` on `EditorState`. They open while typing and on demand with Ctrl+Space. Tab accepts the selected completion while the menu is open. Details in [Schema validation](schema-validation.md).
+
+`Edit > Go to Line...` (Cmd/Ctrl+Alt+G, with Option for Alt on macOS) or the line/column readout opens a `line[:column]` prompt at the current position. Its hint shows `Current Line: X of N (column Y)`. Invalid input or a line past the end keeps the prompt open with an explanation instead of clamping. After a rejected Return the hint uses the foreground color until the next edit.
+
+Markdown and plain text always wrap. `View > Wrap Lines in Code` changes wrapping in open code editors. OpenIt detects tabs and indentation width from the first 500 lines on load. Makefiles and Go use hard tabs with an eight-column tab stop.
+
+Zoom In (Cmd/Ctrl+= or Cmd/Ctrl+Plus) and Zoom Out (Cmd/Ctrl+Minus) scale editor and preview text together across windows. Fit (Cmd/Ctrl+0) and Actual Size (Cmd/Ctrl+1) both reset text to 100%. A non-default percentage appears in the status bar.
 
 ### Diagnostics
 
 Schema results are pushed through the public `DiagnosticSet` on `EditorState` as Error for JSON syntax, unknown properties, and type mismatches. Schema download failure is not a diagnostic. Edits reset the set, so OpenIt reissues diagnostics for the matching revision after validation completes.
+
+`Edit > Next Problem` (F8) and `Previous Problem` (Shift+F8) move the caret through diagnostics in source order, wrap at either end, and show the message. An empty set gives `No problems found.`
 
 ## PDF and images
 
@@ -137,27 +154,31 @@ Schema results are pushed through the public `DiagnosticSet` on `EditorState` as
 
 #### Opening
 
-- `.pdf` opens in the PDF reader; a file whose bytes do not start with `%PDF-` shows the unsupported-format explanation. Files over 256 MiB are refused with the size explanation.
-- Password-protected documents prompt for the password in the window; it is held in memory for that window only and never persisted. A wrong password re-prompts; Cancel keeps the document locked and shows one explanation in place of the pages, with an "Enter Password…" button to reopen the prompt.
+- `.pdf` opens in the PDF reader. A missing `%PDF-` header produces a file error. A PDF over 256 MiB goes to the [system handoff](system-handoff.md).
+- Password-protected documents prompt in the window. The password stays in memory for that window only. A wrong password prompts again. Cancel leaves the pages locked with an Enter Password button to reopen the prompt.
 - Page count and every page's size come from the document structure before any page renders, so the layout is stable from the first frame.
-- Until the document opens, the reader shows `Opening <name>…` centered in place of the pages.
+- While opening, the reader shows the file name and progress in place of the pages.
 
 #### Viewing
 
-- Continuous vertical scrolling with a fixed gap between pages, centered. Opens at fit-to-width. Zoom in and out (Cmd/Ctrl+Plus, Cmd/Ctrl+Minus, scroll wheel with Cmd/Ctrl, pinch), fit to width (Cmd/Ctrl+0), actual size (Cmd/Ctrl+1, one PDF point per logical pixel). Zoom keeps the point under the cursor fixed.
-- Page navigation: Option+Cmd/Ctrl+G (Alt+Ctrl+G on Windows and Linux) or a click on the status bar page readout opens a go-to-page prompt (`page`, prefilled, "Page X of N"); Page Up and Page Down move one page; Home and End move to the first and last page. Invalid or out-of-range input keeps the prompt open instead of clamping, with "Type a page between 1 and N" in the danger color on the existing hint row.
+- Pages scroll continuously with a 16 px gap. A first open fits the width. Reopening restores the page, fractional vertical position on that page, and zoom, including fit to width.
+- Zoom In and Zoom Out use the same keys as text. Cmd/Ctrl+wheel and pinch keep the point under the pointer fixed on both axes. Zoom steps stop at 100% when crossing it. Cmd/Ctrl+0 fits the width; Cmd/Ctrl+1 selects 100% (one PDF point per logical pixel). The percentage menu offers Fit Width, 100%, and 200%.
+- Wheel and trackpad scroll on both axes. Left/Right or Shift+wheel pan wide pages. Up/Down move 48 px. Space or Page Down advances a screen with 48 px overlap; Shift+Space or Page Up goes back. Home and End reach the document edges. The same start and end shortcuts as in Markdown preview apply.
+- `Edit > Go to Page...` (Cmd/Ctrl+Alt+G) or the page readout opens a prompt prefilled with the current page and a `Page X of N` hint. Invalid input keeps it open with `Type a page between 1 and N` in the danger color.
 - Rendering runs off the UI thread at the device scale factor times the zoom. Visible pages render first, then one page above and below. A page not yet rendered at the current scale shows its previous bitmap scaled while the new one is produced, or the page background when there is none. The bitmap cache is bounded to the visible pages plus prefetch and at most 256 MiB per window; older entries are evicted first. The longest rendered edge is capped at 4096 px, the same texture cap images use; beyond that the page is rendered at the cap and scaled up on screen.
-- Every render result carries the request generation it was computed for; a result for a stale scale or a replaced document is dropped.
+- A stale scale or a replaced document invalidates a render result. Zoom does not cancel opening, indexing, searching, or conversion.
 - The status bar shows `Page X of N` on the left (click for go-to-page) and the zoom percentage on the right; the file type shows `PDF`. Pages are painted on the theme background with a page shadow from the theme palette; the paper itself is the PDF's own white.
-- A vertical scrollbar sits at the right edge: it shows the position in the whole document, its thumb drags, and it follows the theme's scrollbar behavior like every other scrolling surface. Its gutter never starts a text selection.
-- No thumbnails, no sidebar, no outline panel.
+- Horizontal and vertical scrollbars show the position and support dragging. Their gutters never start a text selection.
+- `Edit > Go to Heading...` (Cmd/Ctrl+Shift+O) opens a transient list from the PDF outline, like Go to File. The current section is selected. Choosing a heading jumps to its destination. A PDF without an outline shows `This PDF has no outline`. There are no thumbnails, sidebar, or outline panel.
+- Links show a hand cursor and a destination tooltip. HTTP and HTTPS links open in the browser. Internal links, including contents entries, follow direct or named destinations in the PDF. Other link actions are ignored.
 
 #### Text layer, search, selection
 
-- The text layer is built in the background as soon as the document opens: every text item per page with its box in page coordinates. The status bar shows `Indexing…` while it runs on a long document and search is answered for pages already indexed.
+- The text layer is built in the background after opening. The status bar shows indexing progress. Find distinguishes `Indexing...`, `Searching...`, `This PDF has no text`, `Could not read PDF text`, and `No matches`.
 - Boxes map to the rendered page through the page's visible box (`CropBox` intersected with `MediaBox`) and rotation, so highlights and selection sit on the glyphs they name.
-- Search: `Edit > Find…` (Cmd/Ctrl+F) opens a find bar at the top of the pages. Matching is incremental as the query changes and case-insensitive; ligatures (`ﬁ`, `ﬂ`, and the rest of the Alphabetic Presentation Forms block) are folded, diacritics are folded, whitespace runs collapse, and a hyphen at a line end joins the split word so `configuration` matches `configu-` + `ration`. Every match on every visible page is highlighted with the theme's warning color at 0.22 opacity, the current match at 0.55. The bar shows `X of N` (`No matches` when none). Cmd/Ctrl+G and Shift+Cmd/Ctrl+G step forward and back, as do Enter and Shift+Enter in the find bar, scrolling the current match into view with a top offset of the find panel's height plus 24 px, capped at 80% of the viewport height. Cmd/Ctrl+G with no matches opens the find bar. Escape closes the bar, clears the highlights, and keeps the scroll position. A results list under the bar shows one fixed 28 px row per match with its page number and a line of context, up to eight whole rows at once; clicking a row makes it the current match.
-- Selection: click and drag selects text in reading order across page boundaries; Shift+click extends; double-click selects a word; Cmd/Ctrl+A selects the whole document. Cmd/Ctrl+C copies the selected text with one line break per text line and one blank line per page boundary. The selection paints over the glyph boxes with the theme's selection color, the same token as the editor.
+- `Edit > Find...` (Cmd/Ctrl+F) searches as the query changes. Matching ignores case, folds ligatures and diacritics, collapses whitespace runs, and joins words split by a line-end hyphen, so `configuration` matches `configu-` + `ration`. The first result is on or after the current page, wrapping if necessary. Reloading refreshes results without jumping. Highlights use the theme's warning color at 0.22 opacity, the current one at 0.55.
+- The bar shows `X of N`. A scrollable, virtualized list below it follows the current match and displays up to eight 28 px rows. Each row shows the page and a snippet centered on that occurrence, preserving case and emphasizing the match. Clicking a row or stepping with the shared Find shortcuts reveals it below the panel, even on the first line of page one. Escape from the pages or bar clears Find and keeps the scroll position.
+- Selection: text shows an I-beam. Dragging selects in reading order across pages and scrolls past the viewport edge until release. Shift+click extends; double-click selects a word. `Edit > Select All` (Cmd/Ctrl+A) selects all available text. `Edit > Copy` (Cmd/Ctrl+C) copies the selection with a line break per line and a blank line at page boundaries. Selection uses the editor's selection color.
 - Search and selection operate on the text layer only. Scanned pages stay viewable and have no text; OCR is out of scope.
 
 #### PDF to Markdown
@@ -171,19 +192,17 @@ The Markdown icon is disabled until the document has loaded and shows a working 
 
 #### Generating
 
-- Generation runs off the UI thread through `pdf-inspector` with headings, lists, code blocks, bold, italic, links, tables, header and footer stripping, hyphenation repair, and page-number removal enabled. The status bar reads `Generating…` during text extraction and `Rendering figures… X of N` while figures are produced. Cancel takes effect between figures; a cancelled result is dropped.
-- The Markdown is written immediately, beside the PDF, with the same name and a `.md` extension (`paper.pdf` gives `paper.md`). A name already taken by a file OpenIt did not write in this session gets a number (`paper-2.md`), so nothing of the user's is overwritten. Regenerating replaces the file OpenIt wrote.
+- Generation runs off the UI thread through `pdf-inspector` with headings, lists, code blocks, bold, italic, links, tables, header and footer stripping, hyphenation repair, and page-number removal enabled. The status bar shows conversion progress by page. Cancellation drops the result.
+- Conversion writes `paper.md` beside `paper.pdf`. If `paper.md` exists, the prompt offers Open paper.md, Convert Again, or Cancel. Open uses the existing file. Convert Again chooses a free numbered name such as `paper-2.md`, preserving both the previous file and its figure folder.
 - Figures: every image placeholder the converter emits is replaced by a rendered crop of that region of the page (through hayro at twice the page's point size, capped at 2048 px on the longest edge, with 4 pt of slack so labels beside the artwork come along), so raster and vector figures both come through. The crops are written to a sibling folder named after the file (`paper-images/p003-01.png`: page, figure index) and linked relatively. When the output stem changes, only this conversion's own `![Figure](...)` links are retargeted; ordinary links and other image links stay unchanged.
-- A folder that cannot be written (a read-only disk, a document opened from a mounted image) sends the file and its figures to `<temp>/openit/<stem>.md` instead, and the status bar names the location.
-- The status bar reports where the file landed (`Saved paper.md`), and adds `N pages skipped (no text)` when the document had pages the converter could not read.
+- If the folder is not writable, OpenIt tries a temporary folder for the file and its figures. The Markdown status bar in Preview or Edit reports the saved name and any pages skipped for lack of text. Temporary output also offers Show File.
 
 #### The Markdown views
 
 - The generated file is an ordinary document from that moment on: the preview and the editor are the same surfaces every Markdown document uses, with syntax highlighting, find and replace, undo, and the go-to-line prompt, and Cmd/Ctrl+S saves it. Autosave, draft recovery, and external-change detection apply to it exactly as they do to a Markdown window.
-- The window's title bar shows the PDF's name in the PDF view and the Markdown file's name, with the dirty marker, in the other two.
-- The status bar belongs to whichever view is showing: page position and zoom for the pages, line and column and the language for the editor. Returning to the pages clears the Markdown save notice.
-- Closing the window with unsaved Markdown edits offers Save, Discard, and Cancel, the same as closing any dirty document. The PDF itself is never modified.
-- Relaunching after a quit with unsaved edits restores the Markdown document in its own window, because it is a file of its own; the PDF window restores separately.
+- The title, represented file, dirty marker, file-manager command, and status bar follow the active view. The PDF itself is never modified.
+- Closing, quitting, or replacing the document checks for unsaved Markdown edits even when the pages are showing. Save, Discard, and Cancel work as in a standalone text window. A failed save stops the operation.
+- After a crash the Markdown draft recovers in its own window. The PDF's reading position is separate from the draft.
 
 #### Failures
 
@@ -199,41 +218,41 @@ Faithful for text-heavy documents (papers, manuals, reports). Tables are best-ef
 
 - Raster, decoded by the `image` crate: PNG (including APNG), JPEG, GIF, WebP, BMP, ICO and CUR, TIFF, TGA, PNM. GIF, WebP, and APNG animations play. EXIF orientation is applied on decode.
 - Vector: SVG rasterized by `resvg`, static subset only (no scripts, events, or animation). Fonts come from the system font database. `href` references resolve through the document resource resolver against the document's own directory; `data:` URLs embedded in the file are allowed; remote references render a placeholder for that element and the rest of the document still renders. OpenIt owns this path and never uses GPUI's SVG renderer, whose default resolver reads any local file.
-- Every other type, including HEIC, AVIF, JPEG XL, JPEG 2000, PSD, OpenEXR, camera RAW, and GPU texture containers, is **not supported** and shows the unsupported-format explanation.
+- Other image types, including HEIC, HEIF, AVIF, JPEG XL, JPEG 2000, PSD, OpenEXR, camera RAW, and GPU texture containers, go to the [system handoff](system-handoff.md).
 
 #### Viewing
 
-- Open fitted to the window. Zoom in and out (Cmd/Ctrl+Plus, Cmd/Ctrl+Minus, scroll wheel with Cmd/Ctrl, pinch), fit (Cmd/Ctrl+0), actual size (Cmd/Ctrl+1), pan by dragging when the image exceeds the viewport. SVG 100% uses the document's nominal dimensions, not its denser rasterized texture.
-- Dimensions and format come from the original file header, not the decoded texture; dimensions used by the status bar and export source reflect EXIF orientation. The status bar shows `W x H · FORMAT · size`, the frame count for animations, and the zoom percentage on the right.
-- Decoding runs off the UI thread under the existing byte and pixel limits. The texture is capped at 4096 px on the longest edge; larger images are downsampled for display and raster actual size is exact only up to that cap. The original dimensions are still reported from the header.
-- Until the first decode lands, the viewer shows `Opening <name>…` centered in place of the image.
-- Background: white, black, or checkerboard. Default: checkerboard when the image has an alpha channel or is an SVG, otherwise the theme background. The choice is per window and not persisted. The checkerboard is painted in screen space (8 px cells in two theme-derived greys, 0.2 apart in lightness and shifted inward near white or black) so it stays sharp at every zoom. A swatch icon in the title bar cycles it; its tooltip names the current and next backgrounds and refreshes on the next mouse move after a change. `View > Image Background` holds the same states as radios, checked for the frontmost image window.
-- Panning stops at the image: one that fits the window stays centered, and a larger one stops when its edge reaches the window edge.
+- Images open fitted to the window. Cmd/Ctrl+wheel and pinch zoom around the pointer. Keyboard zoom uses the center and stops at 100% when crossing it. Cmd/Ctrl+0 fits; Cmd/Ctrl+1 selects 100%. The percentage menu offers Fit, 100%, and 200%.
+- At 100%, one source pixel maps to one physical display pixel. Percentages use the original dimensions from the first display, not the decoded texture. SVG uses the document's nominal dimensions. Decoding runs off the UI thread under byte and pixel limits. The display texture is capped at 4096 px on its longest edge, so a larger source can fill its actual size without showing all its detail.
+- The status bar shows `W x H · FORMAT · size`, the frame count for animations, and the zoom percentage. Dimensions and export size account for EXIF orientation and edits. While decoding, the viewer shows the file name and opening progress.
+- The background button cycles Checkerboard, White, Black, and Theme. Transparent images and SVG default to Checkerboard; opaque images default to Theme. The checkerboard stays sharp at every zoom and paints only behind the image. `View > Image Background` checks the front window's choice and offers Next Background. The choice is per window and not persisted.
+- A fitting image stays centered. Left/Right then browse the previous or next image in [Go to File order](nearby-files.md), without the picker limit or wrapping at either end. A larger image pans with the arrow keys or by dragging, stopping at its edges. The pointer changes from a grab hand to a closed hand while dragging.
+- Space or the Play/Pause button toggles animation. Reduced motion starts animations paused. Copy (Cmd/Ctrl+C) encodes the displayed frame as PNG off the UI thread, including edits and transparency.
 
 #### Editing
 
-- Rotate left and right by quarter turns (Cmd/Ctrl+L, Cmd/Ctrl+R) and flip horizontally and vertically, from `Tools` or the title bar icons. There is no crop, resize in place, or annotation.
-- A turn reaches the file on its own: the write waits five seconds so a burst of turns is one write, and closing the window or quitting flushes it first. The status bar says `Saved` when it lands, and a draft covers the gap so a crash in between loses nothing. The document is never left for the user to save, and closing asks nothing. Cmd/Ctrl+Z steps back through the turns and writes again; Cmd/Ctrl+Shift+Z steps forward.
-- Every write encodes from the bytes the file had, never from the previous write, so repeated turns cannot stack re-encodings and a turn back to the original orientation restores the original file byte for byte. A JPEG therefore pays one re-encode at most, whatever the user does.
-- Writes go through the atomic save path for the formats `image` can encode (PNG, JPEG, BMP, TIFF, TGA, GIF including animation). ICO, CUR, PNM, and SVG cannot be written in place: the turn stays in the window, and the status bar names Export as the way out.
-- Clipboard images are untitled PNG documents: they are the one image the window holds unsaved, so they checkpoint as drafts and Cmd/Ctrl+S opens Save As with a `.png` default. Closing one offers Save, Discard, and Cancel.
-- Recovery checkpoints store the clipboard bytes and the transform under the draft size limit. A clipboard image over the limit is not checkpointed and the status bar says so.
-- A file changed by another application replaces the window's bytes and clears the turn history; the file on disk is the truth.
+- `Tools` offers Rotate Left (Cmd/Ctrl+L), Rotate Right (Cmd/Ctrl+R), Flip Horizontal, and Flip Vertical. Rotations are quarter turns. The title bar also offers Rotate Left. There is no crop, resize in place, or annotation.
+- Turns and flips are unsaved edits. Cmd/Ctrl+S saves. Only opt-in autosave writes after a pause. Close, quit, and same-window navigation offer Save, Discard, and Cancel. A canceled or failed save leaves the image and its draft open.
+- Undo (Cmd/Ctrl+Z) and Redo (Cmd/Ctrl+Shift+Z) step through orientations. Returning to the saved orientation clears the dirty marker. Each save encodes from the original bytes, not the previous write, so JPEG losses do not accumulate. Saving the original orientation restores the original file byte for byte.
+- The atomic save path supports still PNG and WebP, JPEG, BMP, plain single-page TIFF, TGA, and GIF including animation. JPEG, PNG, and still WebP retain the ICC profile and EXIF data with orientation reset. APNG, animated WebP, TIFFs that would lose pages or metadata, ICO, CUR, PNM, and SVG require Export. The status explains why and Save opens Export without closing the document.
+- Clipboard images start untitled. Save suggests `Untitled.png`. A recognized output extension chooses the format, which subsequent saves and recovery retain. A successful save adds the path to Open Recent.
+- Recovery drafts preserve the original bytes and the saved and edited orientations within the draft size limit. If the image exceeds the limit the status bar says so.
+- A clean image reloads external changes and clears its turn history. An unsaved edit stays in the window. If the file changed on disk, Save refuses to overwrite it and directs the user to Export.
 
 #### Export
 
-`File > Export...` (Cmd/Ctrl+Shift+S) opens one dialog and never changes the open document. The panel is 560 px wide, constrained to the window, with all formats on one row. Its header and footer stay fixed while the options scroll; its height leaves room above the image window's status bar, keeping Output, Cancel, and Export reachable.
+`File > Export...` (Cmd/Ctrl+Shift+S in an image window) writes a copy without changing the open document. The 560 px panel fits the window. The output dimensions or validation message, Cancel, and Export stay in the header while the options scroll.
 
-- Format: PNG, JPEG (with quality), WebP lossless, BMP, TIFF, GIF. A permanent Quality row accepts 1 to 100 for JPEG, default 85; it is disabled for other formats and retains the value across format switches.
-- Size: width and height with aspect lock, presets Original, 50%, 1080p (fit inside 1920 x 1080), and Custom. Pixels and Lock aspect are disabled for Original. The 1080p fields show the fitted output size under Fit inside and 1920 x 1080 under Exact size. SVG rasterizes at the requested size directly; raster images resample with Lanczos3.
-- Background: transparent (formats with alpha), white, black.
-- Advanced (collapsed by default): sizing rule `Fit inside` (default) or `Exact size`; metadata `Strip` (default) or `Keep ICC profile`. A chevron shows the expanded state, and 80 px remains reserved for the rows so toggling the section does not move the footer.
-- The dialog shows the output pixel size, then the platform save prompt. Encoding runs off the UI thread; the status bar reports `Exported <name>` on success or the failure in place.
-- The dialog takes focus on open; Escape or Cancel closes it and returns focus to the image. The native Save and Export panels also return focus to the image when they finish.
+- Format: PNG, JPEG, lossless WebP, BMP, TIFF, or GIF. Only JPEG shows Quality (1 to 100, default 85).
+- Size: Original, 50%, 1080p (fit inside 1920 x 1080 without enlarging), or Custom. Custom shows pixel dimensions. Invalid dimensions prevent export. SVG rasterizes at the requested size; raster images resample with Lanczos3.
+- Background appears for a source with alpha. White and Black are available for every format, Transparent only where the output supports alpha.
+- Advanced appears when there are applicable options. Custom sizing offers Fit inside with optional Lock aspect, or Exact size. Keep the color profile is available when the source has an ICC profile and the encoder supports it.
+- Tab and Shift+Tab move through the controls. Enter or Export opens the native save panel; canceling that panel preserves the choices. A recognized extension chooses its encoder. Otherwise the selected format's extension is appended. Export refuses to replace the open image.
+- Encoding runs off the UI thread. The dialog shows progress and failures; success reports `Exported <name>`. Escape or Cancel dismisses the dialog and returns focus to the image. Confirmations fade; errors and instructions stay visible until the next action.
 
 ### Failure behavior
 
-Corrupt or unsupported documents show an explanation in place of the viewer. A failed background job never replaces the current document with stale content.
+An unreadable header or a failed open names the file and cause in the requesting window or an empty one. A later decode or render failure stays in the viewer. A failed background job never replaces the current document with stale content.
 
 ## Configuration validation
 
@@ -246,7 +265,7 @@ JSON, JSONC, and JSON5 documents complete from a JSON Schema and show quiet sche
 - Catalog: index only in the binary. Schema bodies come from cache, then the resolver.
 - Scheduling: validation runs once on open, then 1 s after the last edit. Stale revisions are dropped. Compiled validators are reused until the schema identity changes.
 - Completions: properties at the cursor, including nested object properties, and `enum` values from the loaded schema. No snippets. With no schema loaded, this provider contributes nothing.
-- Feedback: `DiagnosticSet` Error for JSON syntax, unknown properties, and type mismatches. Status shows the schema name, or "No schema", muted like the language segment. Click opens the picker. Never a count, never danger or warning color.
+- Feedback: `DiagnosticSet` Error for JSON syntax, unknown properties, and type mismatches. Next Problem and Previous Problem step through them. The status button shows the schema name or `No schema`, muted like the language, without a count or error color. It opens `Select a schema...` with a check beside the current choice.
 - Download failure after allow: one log line. Not a diagnostic, not a status color, not a bar. Unknown domain still uses the permission bar.
 - All results are advisory. Save stays available.
 
@@ -265,14 +284,15 @@ One theme is in effect for the whole application: one theme for every window, ap
 - `mode = "light"` or `"dark"` pins that kind regardless of the OS.
 - Defaults: `light = "warm-burnout-light"`, `dark = "warm-burnout-dark"`. An unknown id falls back to the default of its kind; if no catalog theme resolves, a built-in palette and configuration of that kind still populate `ActivePalette`. The settings file is left as written.
 - The OS accent color is not used. GPUI exposes no accent API, and a theme needs a whole palette to keep contrast, so one foreign color would not compose with it.
+- Bundled and user themes use the same contrast correction. Links, muted text, warnings, errors, and button labels target at least 4.5:1 against their backgrounds. Focus rings and the 2 px file-drop ring target 3:1. A selected picker row is distinct from hover. Editor selection uses a translucent fill; search matches inherit a desaturated version of it.
 
 ### Menu
 
 View > Appearance holds System, Light, Dark (radio). Choosing one writes `mode` to the settings file.
 
-View > Color Theme..., Cmd/Ctrl+K Cmd/Ctrl+T, and the palette button in the title bar open the theme picker: a command palette listing the themes under "Light Themes" and "Dark Themes" (the OS kind first) with live preview while moving; Enter writes the pick as the `light` or `dark` id and, when the pick is of the other kind than the one shown, pins `mode` to that kind; Escape closes even with a query typed and restores the configured theme.
+`View > Color Theme...` or Cmd/Ctrl+K Cmd/Ctrl+T opens `Select a color theme...`. Light Themes and Dark Themes are grouped by appearance, with the current choice checked. Typing, arrow keys, and hover preview a theme. Enter sets the corresponding `light` or `dark` id. In System mode the footer explains that picking the opposite appearance stops following the system. Escape closes even with a query typed and restores the configured theme. Switching to a font picker also ends the theme preview.
 
-View > Font is the submenu for UI Font and Code Font. View > Font > UI Font... and Cmd/Ctrl+K Cmd/Ctrl+U open the UI Font picker; View > Font > Code Font... and Cmd/Ctrl+K Cmd/Ctrl+C open the Code Font picker. Each picker lists the fonts installed on the machine with live preview while moving; Enter writes that family; Escape restores the saved pair.
+`View > Font > UI Font...` (Cmd/Ctrl+K Cmd/Ctrl+U) and `Code Font...` (Cmd/Ctrl+K Cmd/Ctrl+C) list installed fonts. Typing, arrow keys, and hover preview a family. Enter saves it; Escape restores the saved pair. System Default clears just that slot. An unavailable configured family stays checked and preselected. Details in [Font selector](font-selector.md).
 
 ## Resource permissions
 
@@ -296,11 +316,13 @@ One resolver in the document library decides every document resource: local path
 
 ### Decision order
 
-Local file, then cache, then allowlist. Anything else shows the nonblocking permission bar with three choices: allow this domain family (persisted; it covers the family's subdomains), Not now (the document stops asking for the pending families and keeps their placeholders; nothing is saved), or Always allow…, which asks once more in the bar before setting `allow_remote`. Escape backs out of that confirmation without granting access. The bar uses the status bar's text size, and its buttons have a border at rest. Denied resources are never fetched or cached. Multiple resources from one family collapse into one prompt.
+Local file, then cache, then allowlist. Otherwise the nonblocking bar offers Not now (set aside pending families for this document), Allow (save the named domain family, including its subdomains), or Always allow... (ask for confirmation). Allow everywhere sets `allow_remote`; Cancel or Escape goes back without granting access. The confirmation and notice explain how to turn it off in `OpenIt > Settings...`. The question truncates before the buttons, which remain keyboard accessible. Denied resources are never fetched or cached. Multiple resources from one family share a prompt.
 
 ### Markdown images
 
-Images load through a per-document `ImageCache` installed as an ancestor of the `TextView`. GPUI consults it before its shared default loader, so the cache resolves the original URL against the document base and authorizes it before any fetch. A fetch or decode failure shows the same placeholder as a denied image rather than an empty gap. Markdown source is never rewritten, which preserves source positions.
+Every Markdown image goes through `DocumentImageCache`, including images in HTML and embedded `data:` URLs. The cache resolves the original URL against the document base and authorizes it before any fetch. Blocked or broken images show alt text and a reason. Reload retries failed images. Markdown source is never rewritten.
+
+Image-only HTML blocks with `align="center"` center their images and linked badges, including Markdown images inside centered divs. The renderer respects image dimensions, alt names, and the same loading policy. Mixed text and image blocks stay with GPUI Kit so selection and Find still work.
 
 ### SVG
 
@@ -314,11 +336,13 @@ SVG images in documents rasterize through the same `resvg` path as standalone SV
 
 ### Open requests
 
-Every entry point produces an open request: Finder or Explorer open, `openit <path>...`, drag onto icon or window, Cmd/Ctrl+O, Cmd/Ctrl+N from clipboard, and relaunch recovery. A path already open focuses its window instead of opening a duplicate. A path the readers refuse goes to the system's default application instead of a window, per [System handoff](system-handoff.md). Every other request ends in its own window.
+Finder or Explorer, `openit <path>...`, drops, Open..., Open Recent, New from Clipboard, local Markdown links, and recovery share open routing. A path already open focuses its window. The first document fills an empty window if one exists; other documents open in their own windows. A file with no reader goes to the [system handoff](system-handoff.md). Failed opens name the file and cause in the requesting window or an empty one, including missing paths, folders, and errors from the file panel or clipboard decoder.
+
+`File > Open Recent` lists up to 15 paths, most recent first, with Clear Menu. Successful opens, replacements, recovery, and saves to a new path update the list. Opening a missing recent file warns and removes it. OpenIt also reports recent files to the macOS Dock and the Windows jump list.
 
 Clipboard text from Cmd/Ctrl+N or a paste into the empty window is detected as JSON when it is a valid object or array, otherwise as Markdown when its syntax score reaches two: a fence or table rule counts two; a heading, two or more list items, a quote, a link, and bold each count one. Everything else opens as plain text. The detected type uses the same opening mode as a file, and the language picker permits an override.
 
-New document windows cascade 28 px right and down from the frontmost window on its display. A step that would run off the display wraps to 28 px inside its top-left corner; with no frontmost window, the first window is centered.
+Document windows remember their size and fit within the display's visible bounds. They cascade 28 px right and down, wrapping near the top left when the next step would run off the display. Concurrent opens reserve distinct positions. Window titles and recent-file entries add distinguishing folders for matching file names.
 
 ### Command line
 
@@ -326,39 +350,59 @@ The app binary is the `openit` command: it hands requests to the running instanc
 
 ### Empty window
 
-The placeholder is a document session in its empty state: the app mark, a muted Select a file button, and "or drag and drop a file, or paste". A drop or paste fills it; a second drop opens a new window. Details in [Open requests](open-requests.md).
+An empty window shows the app mark, Select a file, and `Drop a file here, or paste text, an image or a file.` A drop, Cmd/Ctrl+V, or Cmd/Ctrl+N fills it. An unusable clipboard briefly shows `Nothing to open on the clipboard`. Cmd/Ctrl+P opens Go to File at the home folder. Details in [Open requests](open-requests.md).
 
 ### Nearby files
 
-The title bar file name and Cmd/Ctrl+P open a fuzzy picker over the open document's directory; a pick replaces the document in the same window. Details in [Nearby files](nearby-files.md).
+The title bar file name and Cmd/Ctrl+P open `Go to a file...` in the document's directory. Choose `../` to move up. The picker counts hidden unsupported files and reports when it limits results to 100 matches, keeping the current file if it matches. A pick replaces the document in the same window after resolving unsaved changes. Details in [Nearby files](nearby-files.md).
 
 ### Git changes
 
-A text document whose file differs from git `HEAD` shows a changes toggle in the title bar; it, View > Show Changes, and Cmd/Ctrl+Shift+D cover the body with a read-only diff and return to the previous mode. View > Diff Layout picks Automatic (side by side when the window is at least 1100 px wide, inline below, switching as the window resizes), Side by Side, or Inline; the choice applies to open windows and persists as `diff_layout` (`auto` | `side_by_side` | `inline`, default `auto`). The nearby-files picker marks file rows that differ from `HEAD` once git answers for the listed directory. Details in [Git diff](git-diff.md).
+A tracked text file that differs from `HEAD` shows a changes toggle. It, `View > Show Changes`, and Cmd/Ctrl+Shift+D switch between the previous mode and a read-only diff of the saved file. A dirty document says `Unsaved edits are not included`. Previous Change (Cmd/Ctrl+Shift+G) and Next Change (Cmd/Ctrl+G) appear beside the toggle while the diff is open.
+
+`View > Diff Layout` offers Automatic (side by side at 1100 px or wider, inline below, switching on resize), Side by Side, and Inline. The choice applies to all open windows. Nearby files marks changes once git answers for the listed directory. Details in [Git diff](git-diff.md).
 
 ### Chrome
 
-One title bar drawn by the application beside the traffic lights (gpui-component `TitleBar`, transparent system title bar): file name with the dirty marker, then the content actions on the right as bare icons (changes toggle for text files with uncommitted git changes, mode toggle for Markdown, rotate left and background cycle for images, PDF and Markdown views for PDFs). Clicks on those icons stop there, so the bar's own double-click does not zoom the window. The theme picker is reached from the View menu and Cmd/Ctrl+K Cmd/Ctrl+T, not from an icon. The icons carry no frame at rest; a rounded fill appears on hover and deepens while pressed, and each one shows a tooltip naming what a click does with its shortcut, drawn the platform's way (`⇧⌘E` on macOS, `Ctrl+Shift+E` elsewhere). The file name's tooltip names Go to File and its shortcut. The tooltips are mounted by the window, because gpui-component routes its own through the `Root` OpenIt does not use. The bar is filled flat with the theme's title bar color, overriding the toolkit's default gradient, so it reads the same in every theme. No second toolbar row. Menus and shortcuts hold everything else.
+One application-drawn title row holds the file name, dirty marker, and content actions: changes and stepping for text, the Markdown mode toggle, Rotate Left and the background cycle for images, or the PDF and Markdown views. The file name is a keyboard-focusable Go to File button with a full-path tooltip. Long names truncate before the chevron and action buttons. The window reports its represented file and edited state to the system.
 
-The status bar shows metadata on the left and the file type on the right. For text: line/column while editing (click opens the go-to-line prompt: `line[:column]`, prefilled with the current position, showing "Current Line: X of N"), absent in preview, which has no caret and the language name (click opens the language palette listing compiled-in grammars except the injection-only `markdown_inline` and `jsdoc`; the pick changes highlighting for the session and decides whether the document offers Markdown preview). Labels include GraphQL, CMake, and Protocol Buffers; the current language is preselected and scrolled into view, and Escape closes even with a query typed. JSON-family documents show the schema name, or "No schema", muted left of the language name; a click opens the picker. Never a count, never danger or warning color. Images show dimensions, format, file size, and frame count on the left and the zoom percentage on the right. PDFs show `Page X of N` on the left (click opens the go-to-page prompt), indexing and generation progress beside it, and the zoom percentage on the right; a PDF window showing its generated Markdown shows that document's own readouts instead.
+The flat title bar uses the theme's title color. Bare icons pick up a faint rounded fill on hover and a deeper fill on press. Clicks stop at the button rather than zooming the window on a double-click. Buttons have accessible names and tooltips with platform shortcuts. Tab and Shift+Tab move through controls and single-line fields; the editor keeps its indentation bindings. There is no second toolbar row.
 
-The bar floats at the bottom while editing, with a translucent strip; the editor reserves one bar height below its viewport, so typing, go-to-line, and revealed matches cannot land underneath it, and the bar blocks clicks through to the editor. In every other view it takes its own opaque row, so an image, a page, or a rendered document is never covered by it. Markdown preview hides the status bar and editing shows it. `View > Always Show Status Bar` (`always_show_status_bar`, default `false`) pins it visible in both. A source warning, a save error, or a settings error shows it regardless of mode or setting.
+Text status buttons show line and column in Edit, the schema for JSON-family documents, and the language. `Select a language...` lists compiled-in grammars except injection-only `markdown_inline` and `jsdoc`, with the current language checked and in view. A choice changes highlighting for the session and controls Markdown preview availability. Escape dismisses a picker even with a query typed. Image and PDF status bars show the metadata and zoom controls described above.
+
+The editor reserves space for its translucent status strip so the caret and revealed matches stay clear. In other views the bar occupies its own opaque row. Preview and the diff hide it by default. `View > Always Show Status Bar` pins it. A non-default text scale, notice, image problem, source warning, save error, or unsaved edits excluded from the diff bring it back. Notices can offer Show File and Dismiss. Settings errors appear separately in every window.
 
 Floating picker and shared dialog borders mix the theme border 30% toward the foreground in dark themes, keeping their edges visible without changing light-theme borders.
 
-Native menus: `OpenIt` (Install Command Line Tools... (macOS), Check for Updates..., Quit Cmd/Ctrl+Q), `File` (New from Clipboard Cmd/Ctrl+N, Open... Cmd/Ctrl+O, Go to File... Cmd/Ctrl+P, Close Window, Save, Export... Cmd/Ctrl+Shift+S for images, Convert to Markdown Cmd/Ctrl+Shift+M for PDFs), `Edit` (Undo, Redo, Cut, Copy, Paste, Select All as OS actions; Find... Cmd/Ctrl+F for text, Markdown preview, and PDFs; Select Next Occurrence Cmd/Ctrl+D in the editor), `View` (Toggle Preview / Edit, Always Show Status Bar, Markdown Preview Width, Image Background, Zoom In, Zoom Out, Fit, Actual Size, Go to Page... Option+Cmd/Ctrl+G and PDF Pages Cmd/Ctrl+Shift+P for PDFs, Appearance, Color Theme...), `Tools` (Rotate Left, Rotate Right, Flip Horizontal, Flip Vertical for images). On macOS an item the focused window cannot act on is disabled. The binary is named `OpenIt` so the platform shows that name in the application menu.
+macOS uses the native menu bar. Windows and Linux expose the same menu model through Menu in the title row or F10. Arrow keys navigate, Enter chooses, and Escape dismisses. Checks, shortcuts, and unavailable commands reflect the active window. Cmd/Ctrl means Cmd on macOS and Ctrl elsewhere.
+
+- **OpenIt:** About OpenIt, Check for Updates..., Settings... (Cmd/Ctrl+,), then on macOS Install Command Line Tools..., Services, Hide OpenIt (Cmd+H), Hide Others (Cmd+Option+H), and Show All. Quit OpenIt (Cmd/Ctrl+Q) is on every platform. About shows the version and license offline; opening the project link is optional.
+- **File:** New from Clipboard (Cmd/Ctrl+N), Open... (Cmd/Ctrl+O), Open Recent (including Clear Menu), Go to File... (Cmd/Ctrl+P), Close Window (Cmd/Ctrl+W), Save (Cmd/Ctrl+S), Save As... (Cmd/Ctrl+Shift+S for text), Autosave, Export... (Cmd/Ctrl+Shift+S for images), Convert to Markdown (Cmd/Ctrl+Shift+M), and Reveal in Finder on macOS or Show in Folder elsewhere.
+- **Edit:** Undo, Redo, Cut, Copy, Paste, Select All, Find..., Find and Replace..., Select Next Occurrence, Go to Heading..., Go to Line..., Go to Page..., Next Problem, and Previous Problem.
+- **View:** Toggle Preview / Edit, Show Changes, Diff Layout (Automatic, Side by Side, Inline), Always Show Status Bar, Markdown Preview Width (Readable, Wide, Full Width), Wrap Lines in Code, Zoom In, Zoom Out, Fit, Actual Size, PDF Pages, Image Background (Theme, White, Black, Checkerboard, Next Background), Pause or Play Animation, Appearance (System, Light, Dark), Color Theme..., and Font (UI Font..., Code Font...). macOS adds Enter Full Screen.
+- **Tools:** Rotate Left, Rotate Right, Flip Horizontal, and Flip Vertical.
+- **Window:** Minimize (Cmd+M on macOS), Zoom, and on Windows and Linux Full Screen (F11).
+- **Help:** OpenIt Help opens the project README. Report an Issue opens the project's issue form.
 
 ### Settings
 
-One TOML file in the platform config directory: autosave, `auto_check_updates` (default `false`), `always_show_status_bar` (default `false`), `allow_remote` (default `false`), `allowed_domains` (default `github.com`, `githubusercontent.com`, `schemastore.org`), `[theme]`: `mode` (`system` | `light` | `dark`), `light`, `dark` theme ids, `[font]`: `ui` (UI Font) and `code` (Code Font), manual schema choices, and the session window list used for recovery. Changes apply to open windows without restart. View > Font > UI Font... and Cmd/Ctrl+K Cmd/Ctrl+U write `ui`; View > Font > Code Font... and Cmd/Ctrl+K Cmd/Ctrl+C write `code`.
+`OpenIt > Settings...` (Cmd+, on macOS, Ctrl+, elsewhere) opens `<config_dir>/openit/settings.toml`. If missing, OpenIt creates it with the editable settings and their active values. Changes apply without restarting. The loader accepts up to 1 MiB.
 
-Markdown preferences use `markdown_preview_width` (`readable` | `wide` | `full_width`, default `readable`) and `markdown_mode` (`preview` | `edit`, default `preview`). Width changes apply to open previews; the mode preference only controls newly opened or restored Markdown windows. Opening other text formats does not change the remembered Markdown mode.
+- `autosave`, `auto_check_updates`, `always_show_status_bar`, `wrap_code`, and `allow_remote` default to `false`. `allowed_domains` starts with `github.com`, `githubusercontent.com`, and `schemastore.org`.
+- `text_scale` is a percentage, default `100`, clamped for display to 50 through 300. `wrap_code` affects code only.
+- `markdown_preview_width` (`readable`, `wide`, `full_width`; default `readable`) applies to open previews. `markdown_mode` (`preview`, `edit`; default `preview`) controls newly opened and restored Markdown documents only. Opening other text does not change it.
+- `diff_layout` is `auto` (default), `side_by_side`, or `inline`. `[schemas]` stores manual picks by canonical path.
+- `[theme]` stores `mode` (`system`, `light`, `dark`) and the `light` and `dark` theme ids. `[font]` stores `ui` and `code`; blank or absent values select toolkit defaults.
+
+If `settings.toml` does not parse, OpenIt leaves it untouched and shows the error location and a warning that settings changes are not saved. In-app changes still apply in memory. When the file is repaired, OpenIt merges pending choices with the repaired settings and resumes saving.
+
+`<data_local_dir>/openit/state.toml` separately remembers the window size, 15 recent files, and the last reading position and zoom for up to 200 PDFs. Recovery drafts are separate from both files.
 
 ### Updates
 
 Packaged builds check GitHub Releases through cargo-packager-updater. The manifest is `https://github.com/felipefdl/openit/releases/latest/download/latest.json`. Bundles are minisign-verified with the packager public key. Debug builds never check on their own.
 
-`OpenIt > Check for Updates...` opens the Updates modal in the current window and checks immediately. The modal shows the running version, whether a newer package exists, download progress, and an Automatically check for updates checkbox directly below the detail text. Its height stays fixed, with spare space above the buttons. Install downloads, verifies, and relaunches.
+`OpenIt > Check for Updates...` opens Updates in the current window and checks immediately. It shows the running version, availability, progress, and Automatically check for updates. An up-to-date result offers Close, not Install Update. Install Update resolves unsaved work before downloading, verifies the package, and checks again for edits made during the download. Cancellation or a failed save prevents installation. The installer runs only after the quit and cleanup checks succeed.
 
 `auto_check_updates` is the opt-in. When it is on, a packaged app checks once a few seconds after launch. An available update opens the same modal. Up to date and failed automatic checks stay silent aside from a log line. Checking never runs until the user asks or opts in.
 
@@ -386,20 +430,20 @@ Thresholds come from the first measured baseline, not from assumptions about Rus
 ## Testing
 
 - Document library: unit tests for save and recovery semantics, external-change conflicts, format detection, schema precedence, resolver domain-family and path rules, JSONC diagnostic positions, PDF page geometry and text-box mapping, search normalization, and Markdown figure substitution.
-- Desktop application: a small integration harness for mode switching (position and editor state retained), open-request routing, the permission bar flow, the PDF reader (page layout, go-to-page, find stepping, selection copy, conversion opening its window), and update checks. No screenshot tests.
+- Desktop application: a small integration harness for mode switching (position and editor state retained), open-request routing, the permission bar flow, the PDF reader (page layout, go-to-page, find stepping, selection copy, conversion in the same window), and update checks. No screenshot tests.
 
 ## Prototype gates
 
-The feasibility checks and upstream limitations are tracked in [Blocked features](../blocked-features.md), including reading-position alignment, next-occurrence selection, and the PDF engine's rendering gaps.
+[Blocked features](../blocked-features.md) tracks upstream limitations and feasibility checks, including Markdown layout, editor search colors, PDF rendering gaps, image decoders, and Quick Look.
 
 ## Dependencies and licensing
 
-OpenIt is Apache-2.0. gpui-kit, gpui-component, gpui-base, and gpui-pre are Apache-2.0. `image` is MIT OR Apache-2.0. `resvg`, `usvg`, `tiny-skia`, and `fontdb` are MIT OR Apache-2.0. `jsonschema` and `jsonc-parser` are MIT. `psl` is MIT OR Apache-2.0. `hayro` and its crates are MIT OR Apache-2.0 (its embedded standard-font substitutes and CMaps carry their own permissive notices inside the crate). `pdf-inspector` is MIT and `lopdf` is MIT. `cargo-packager-updater` is Apache-2.0 OR MIT. Directly copied Apache-2.0 code carries its notice. Other products' names, logos, and bundled icon assets are excluded.
+OpenIt is Apache-2.0. GPUI Kit, gpui-component, gpui-base, and GPUI are Apache-2.0. `image` is MIT OR Apache-2.0. `resvg`, `usvg`, `tiny-skia`, and `fontdb` are MIT OR Apache-2.0. `jsonschema` and `jsonc-parser` are MIT. `psl` is MIT OR Apache-2.0. `hayro` and its crates are MIT OR Apache-2.0 (its embedded standard-font substitutes and CMaps carry their own permissive notices inside the crate). `pdf-inspector` is MIT and `lopdf` is MIT. `cargo-packager-updater` is Apache-2.0 OR MIT. Directly copied Apache-2.0 code carries its notice. Other products' names, logos, and bundled icon assets are excluded.
 
 ## References
 
-- gpui-component `EditorState`: https://docs.rs/gpui-component/0.8.1/gpui_component/input/type.EditorState.html
-- gpui-component `TextViewState`: https://docs.rs/gpui-component/0.8.1/gpui_component/text/struct.TextViewState.html
+- gpui-component `EditorState`: https://docs.rs/gpui-component/1.2.0/gpui_component/input/type.EditorState.html
+- gpui-component `TextViewState`: https://docs.rs/gpui-component/1.2.0/gpui_component/text/struct.TextViewState.html
 - hayro: https://docs.rs/hayro/latest/hayro/
 - hayro-syntax `Page`: https://docs.rs/hayro-syntax/latest/hayro_syntax/page/struct.Page.html
 - pdf-inspector Rust API: https://github.com/firecrawl/pdf-inspector/blob/main/docs/rust-api.md
@@ -436,7 +480,7 @@ OpenIt is Apache-2.0. gpui-kit, gpui-component, gpui-base, and gpui-pre are Apac
 - 2026-09-12: Closing the last window quits on Linux and Windows through the existing quit path, unless an open is still in flight. macOS stays resident with no windows so Dock reopen can show an empty one.
 - 2026-09-12: Font selector: UI Font and Code Font persist across color-theme switches; View > Font, Cmd/Ctrl+K Cmd/Ctrl+U, and Cmd/Ctrl+K Cmd/Ctrl+C open the pickers. Details in [Font selector](font-selector.md).
 - 2026-09-14: Updates: `OpenIt > Check for Updates...` opens a modal that checks GitHub Releases; `auto_check_updates` is opt-in and does not run on launch until enabled. Publish writes `latest.json`.
-- 2026-09-15: PDF Cmd/Ctrl+G is Find Next (Shift for previous); Go to Page moves to Option+Cmd/Ctrl+G. Cmd/Ctrl+V on the empty window opens the clipboard the same way as New from Clipboard. The empty-window line reads "or drag and drop a file, or paste".
+- 2026-09-15: PDF Cmd/Ctrl+G advances to the next match (Shift for previous); Go to Page moves to Cmd/Ctrl+Alt+G. Cmd/Ctrl+V in an empty window opens the clipboard the same way as New from Clipboard.
 - 2026-10-04: gpui-kit 0.7.0, hayro 0.8, and current dependencies. Find in the Markdown preview (folded, highlighted, revealed) and Edit > Find reaching the editor's search; permission bar adds Not now and confirms Always allow; PDF and image windows say `Opening <name>…` until content lands; Ctrl+Q quits; tooltips draw shortcuts the platform's way. Markdown heading colors and predefined CJK CMaps are no longer blocked upstream. Fixed: a settings change (a mode toggle, theme, or width) while a Markdown image was loading or waiting for permission aborted the app; the image cache now notifies the view that owns it instead of asking the window mid-event.
 - 2026-10-22: gpui-kit 0.8.0 (gpui-pre 0.3.9), jsonschema 0.60, and current dependencies. Edit > Select Next Occurrence (Cmd/Ctrl+D) and Ctrl+Space schema completions are no longer blocked upstream. resvg stays at 0.46 and ropey at 2.0.0-beta.1 because gpui still pins both.
 - 2026-10-22: UI/UX pass covers editor and preview find, keyboard reading, saved-state tracking, picker selection and dismissal, schema diagnostics and completions, image viewing and export, PDF prompts and conversion, permission controls, clipboard detection, window cascade, and shell dialogs.
@@ -446,3 +490,7 @@ OpenIt is Apache-2.0. gpui-kit, gpui-component, gpui-base, and gpui-pre are Apac
 - 2026-10-28: View > Diff Layout: Automatic, Side by Side, or Inline, persisted as `diff_layout`.
 - 2026-11-01: SVG images in Markdown documents render through OpenIt's bounded `resvg` path instead of a placeholder: a local SVG reads only its own directory, a remote one reads no local file.
 - 2026-12-12: MSRV 1.100. gpui-kit 0.13.0 (gpui-pre 0.3.16), resvg 0.49, hayro 0.10, jsonschema 0.66, notify 9, toml 1.2, and current dependencies; the duplicate resvg 0.45 and notify 8 copies leave the tree, and the lockfile clears the heapless, serde_json, and url advisories and the yanked serde, async-executor, and pin-project-lite releases. Windows open asynchronously (gpui's `open_window` returns a task). `.svgz` decoding sits behind resvg's `svgz` feature. resvg stays at 0.49 and ropey at 2.0.0-beta.1 because gpui still pins both.
+- 2027-01-01: Text Save As, conflict choices, reading position across Markdown modes and reloads, heading and problem navigation, interactive Markdown, Find and diff stepping, text scale, and code wrapping.
+- 2027-01-01: PDF reading position, scrolling, links, search results, outline navigation, and conversion choices. Image edits use explicit save with opt-in autosave, recovery, and format-aware export.
+- 2027-01-01: Shared menus on all platforms, recent files, opening errors, window state, settings repair, theme contrast, keyboard controls, and update installation checks.
+- 2027-01-01: Updated to Rust 1.101, GPUI Kit 1.2.0 on official GPUI 0.3.0, jsonschema 0.68, and jsonc-parser 0.35. `reqwest` 0.12 replaces the GPUI client crate. The lockfile clears the zbus and zvariant advisories.

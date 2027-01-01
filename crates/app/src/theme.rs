@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui_kit::component::highlighter::HighlightThemeStyle;
-use gpui_kit::component::theme::{Theme, ThemeConfig, ThemeConfigColors, ThemeMode as GpuiThemeMode};
+use gpui_kit::component::theme::{Colorize as _, Theme, ThemeConfig, ThemeConfigColors, ThemeMode as GpuiThemeMode};
 use gpui_kit::{App, Global, Hsla, SharedString, Subscription, Window, WindowAppearance};
 use openit_core::settings::ThemeMode as SettingsThemeMode;
 use openit_core::theme::{
@@ -195,7 +195,7 @@ pub fn theme_config(spec: &ThemeSpec, palette: &UiPalette, _base: &ThemeStyle) -
   set_color!(muted, palette.muted);
   set_color!(muted_foreground, palette.muted_foreground);
   set_color!(accent, palette.accent);
-  set_color!(accent_foreground, palette.foreground);
+  set_color!(accent_foreground, palette.list_active_foreground);
   set_color!(input, palette.input_border);
   set_color!(ring, palette.ring);
   set_color!(caret, palette.caret);
@@ -204,16 +204,18 @@ pub fn theme_config(spec: &ThemeSpec, palette: &UiPalette, _base: &ThemeStyle) -
   set_color!(list_active_border, palette.ring);
   set_color!(list_hover, palette.list_hover);
   set_color!(list_even, palette.sidebar);
+  set_color!(list_highlight_foreground, palette.list_highlight_foreground);
   set_color!(list_head, palette.sidebar);
   set_color!(popover, palette.popover);
   set_color!(popover_foreground, palette.popover_foreground);
-  set_color!(selection, translucent_selection(palette.selection));
+  colors.selection = Some(editor_selection(palette).to_hex().into());
   set_color!(link, palette.link);
   set_color!(link_hover, palette.link_hover);
   set_color!(link_active, palette.link_hover);
   set_color!(danger, palette.danger);
   set_color!(danger_foreground, Rgba::rgb(255, 255, 255));
   set_color!(warning, palette.warning);
+  set_color!(warning_foreground, palette.warning);
   set_color!(success, palette.success);
   set_color!(info, palette.info);
   set_color!(scrollbar, palette.background.with_alpha(0));
@@ -255,17 +257,22 @@ fn hex(color: Rgba) -> SharedString {
   color.to_hex().into()
 }
 
-/// Highest selection alpha, the 0.3 gpui-component capped every selection at before 0.13.
-const SELECTION_ALPHA_CAP: u8 = 77;
-
-/// gpui-component 0.13 paints a theme's `selection.background` as given. Themes may author
-/// their player selection or `element.selected` opaque, so the cap keeps selected text readable.
-const fn translucent_selection(selection: Rgba) -> Rgba {
-  if selection.a > SELECTION_ALPHA_CAP {
-    selection.with_alpha(SELECTION_ALPHA_CAP)
-  } else {
-    selection
+/// GPUI paints search hits with the selection's hue, lightness and alpha but
+/// saturation 0.1. Keep a colorful selection and a visible, translucent wash
+/// even for themes that supply a gray, nearly transparent or opaque selection.
+fn editor_selection(palette: &UiPalette) -> Hsla {
+  let mut selection = hsla(palette.selection);
+  if selection.s < 0.1 {
+    selection.h = hsla(palette.primary).h;
   }
+  selection.s = selection.s.max(0.8);
+  selection.l = if palette.kind.is_dark() {
+    selection.l.clamp(0.48, 0.58)
+  } else {
+    selection.l.clamp(0.35, 0.42)
+  };
+  selection.a = 0.3;
+  selection
 }
 
 /// A palette color as a GPUI `Hsla`, for elements gpui-component does not paint.
@@ -601,6 +608,78 @@ mod tests {
       assert_eq!(ThemeCatalog::get(cx).kind("one-light"), Some(ThemeKind::Light));
       assert!(ThemeCatalog::get(cx).kind("gruvbox-dark-hard").is_some());
       assert!(ThemeCatalog::get(cx).kind("ayu-mirage").is_some());
+    });
+  }
+
+  #[gpui_kit::test]
+  fn bundled_themes_keep_text_and_interaction_states_visible(cx: &TestAppContext) {
+    init_theme(cx);
+    cx.update(|cx| {
+      let entries = ThemeCatalog::get(cx).entries.clone();
+      for entry in entries {
+        apply_theme(&entry.id, entry.kind, None, cx);
+        let t = Theme::global(cx);
+        let check = |role: &str, ink: Hsla, surface: Hsla, minimum: f32| {
+          let light = |color: Hsla| {
+            let c = color.to_rgb();
+            let linear = |v: f32| {
+              if v <= 0.04045 {
+                v / 12.92
+              } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+              }
+            };
+            linear(c.r).mul_add(0.2126, linear(c.g).mul_add(0.7152, linear(c.b) * 0.0722))
+          };
+          let a = light(surface.blend(ink));
+          let b = light(surface);
+          let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+          assert!(ratio >= minimum, "{} {role}: {ink:?} on {surface:?} gives {ratio}:1", entry.id);
+        };
+        let panel = t.background.blend(t.sidebar);
+        let hover = panel.blend(t.list_hover);
+        let selected = panel.blend(t.accent);
+        check("selected row", selected, panel, 1.55);
+        check("selection vs hover", selected, hover, 1.25);
+        check("row label", t.accent_foreground, selected, 4.5);
+        check("menu highlight", t.accent_foreground, t.popover.blend(t.accent), 4.5);
+        let ghost = if entry.kind.is_dark() {
+          t.accent.opacity(0.5)
+        } else {
+          t.accent
+        };
+        check("ghost hover", t.accent_foreground, t.background.blend(ghost), 4.5);
+        for bg in [panel, selected] {
+          check("matched query", t.list_highlight_foreground, bg, 4.5);
+        }
+        for bg in [t.background, panel, t.muted, t.popover, t.title_bar, t.status_bar] {
+          check("muted text", t.muted_foreground, bg, 4.5);
+          check("focus and drop ring", t.ring, bg, 3.);
+        }
+        for bg in [hover, selected, t.background.blend(t.list_hover)] {
+          check("muted row text", t.muted_foreground, bg, 4.5);
+        }
+        for bg in [t.background, panel, t.muted] {
+          check("link", t.link, bg, 4.5);
+          check("hovered link", t.link_hover, bg, 4.5);
+        }
+        for bg in [t.background, panel, t.muted, t.status_bar] {
+          check("warning", t.warning, bg, 4.5);
+          check("source changed", t.warning_foreground, bg, 4.5);
+        }
+        for bg in [t.background, panel, t.popover, t.status_bar] {
+          check("error", t.danger, bg, 4.5);
+        }
+        for bg in [t.button_primary, t.button_primary_hover, t.button_primary_active] {
+          check("primary button", t.button_primary_foreground, bg, 4.5);
+        }
+        for bg in [t.button, t.button_hover, t.button_active] {
+          check("button", t.button_foreground, t.background.blend(bg), 4.5);
+        }
+        let hit = Hsla { s: 0.1, ..t.selection };
+        check("search match", hit, t.background, 1.3);
+        assert!(t.selection.s - hit.s > 0.6, "{} selection blends into search", entry.id);
+      }
     });
   }
 

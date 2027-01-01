@@ -89,6 +89,8 @@ pub(crate) fn decode_document_at(
     // `fit` also swaps RGBA into the BGRA order GPUI paints.
     render: to_render_image(vec![image::Frame::new(fit(rotated))]),
     has_alpha: true,
+    has_icc: false,
+    save_restriction: crate::image_decode::save_restriction(bytes, openit_core::document::ImageFormat::Svg),
   })
 }
 

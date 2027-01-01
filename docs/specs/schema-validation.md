@@ -12,10 +12,10 @@ JSON, JSONC, and JSON5 documents complete from a JSON Schema: properties at the 
 
 ## Stack
 
-- `jsonc-parser` 0.34.0, MIT. Features `serde` and `serde_json`. `parse_to_ast` for source ranges.
-- `jsonschema` 0.60.2, MIT. `default-features = false` (defaults pull reqwest and aws-lc-rs). Build with `.offline()` / an in-memory registry after OpenIt has the bytes.
+- `jsonc-parser` 0.34.2, MIT. Features `serde` and `serde_json`. `parse_to_ast` for source ranges.
+- `jsonschema` 0.66.0, MIT. `default-features = false`. Build with an in-memory registry after OpenIt has the bytes.
 - Existing `Fetcher`, `ResourceCache`, and `PermissionRequests` for remote schema documents. Not jsonschema's HTTP client.
-- gpui-base 0.8.1 `EditorState::diagnostics_mut`, `DiagnosticSet::push`, `Lsp.completion_provider` (`CompletionProvider`), and the `ShowCompletions` action bound to Ctrl+Space in the editor. No language-server process.
+- gpui-base `EditorState::diagnostics_mut`, `DiagnosticSet::push`, `Lsp.completion_provider` (`CompletionProvider`), and the `ShowCompletions` action bound to Ctrl+Space in the editor. No language-server process.
 - SchemaStore catalog index (`fileMatch` + `url`), bundled. Schema documents are not bundled; jsonschema already embeds draft meta-schemas.
 
 ## Decisions
@@ -102,7 +102,7 @@ Stop and report: `jsonschema` or `jsonc-parser` failing `cargo deny` or not buil
 - After: 4
 - Local files and remote URLs go through `resolve`, `Fetcher`, `ResourceCache`, and `PermissionRequests`, the same path Markdown images use.
 - `$ref` uses that path with depth 8. Redirects still cannot leave the permitted family.
-- GIVEN an unknown domain family, WHEN a schema URL is needed, THEN the permission bar asks and nothing is fetched until Allow this family or always-allow.
+- GIVEN an unknown domain family, WHEN a schema URL is needed, THEN the permission bar asks and nothing is fetched until Allow or confirmation of Always allow... with Allow everywhere. Not now grants nothing.
 - GIVEN an allowed family and the server fails, WHEN validation runs, THEN one log line, no diagnostic, no status color, no bar.
 - Untitled relative schema never fetches.
 - Done when:
@@ -117,6 +117,7 @@ Stop and report: `jsonschema` or `jsonc-parser` failing `cargo deny` or not buil
 
 - After: 3, 5
 - JSON family only. Runs once on open, then 1 s after the last edit. Drop results whose revision does not match.
+- `Edit > Next Problem` (F8) and `Previous Problem` (Shift+F8) jump to the diagnostic and show its message. They follow source order and wrap at either end. With no diagnostics, the editor says `No problems found.`
 - Push `DiagnosticSet` Error for JSON syntax, unknown properties, and type mismatches. Schema download failure is not a diagnostic.
 - Status: schema name, or "No schema", muted, left of the language segment. Never a count, never danger or warning color.
 - Save still writes.
@@ -145,8 +146,8 @@ Stop and report: `jsonschema` or `jsonc-parser` failing `cargo deny` or not buil
 ### 8. Schema picker, draft and settings persistence
 
 - After: 4, 6
-- Status name click opens the schema picker in `DocumentView`'s existing `Overlay` slot (same as the language picker).
-- The picker labels catalog entries by their first file pattern, stripping a leading `**/` and falling back to the URL file name when there is no pattern, plus a way to choose a local file or URL. Search ranks exact label, label prefix, label substring, other file patterns, then URL; a matching label span is bold. The current schema is preselected, scrolled into view, and marked "(current)". Automatic clears the manual pick. Escape closes even with a query typed.
+- The keyboard-accessible schema name opens `Select a schema...` in the same overlay as the language picker.
+- The picker lists catalog labels, From file..., and a typed schema path or URL. Search ranks exact label, label prefix, label substring, other file patterns, then URL; a matching label span is bold. The current choice is checked, preselected, and scrolled into view. Automatic clears the manual pick. Escape closes even with a query typed.
 - An ambiguous catalog match opens the picker.
 - Persist the manual pick on the draft and in settings keyed by canonical path. Next open of that path uses it. A recovered draft restores it.
 - Done when:
@@ -191,3 +192,4 @@ Stop and report: `jsonschema` or `jsonc-parser` failing `cargo deny` or not buil
 | 2026-09-11 | 8 | Shipped | feat/schema-validation-8 |
 | 2026-09-11 | 9 | Dispatched | feat/schema-validation-9 |
 | 2026-09-11 | 9 | Shipped | feat/schema-validation-9 |
+| 2027-01-01 | 5, 6, 8 | Updated | Permission choices, next and previous problem navigation, and a checked current schema in the keyboard-accessible picker. |
